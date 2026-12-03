@@ -62,14 +62,14 @@ def length_policy(frames: int, folder: str | None) -> dict:
 
 
 # ---------------------------------------------------------------- originals
-def cleanup_window_open(now: datetime | None = None) -> bool:
-    """True once it is CLEANUP_NOT_BEFORE_HOUR or later in CLEANUP_TIMEZONE."""
+def cleanup_window_open(now: datetime | None = None, hour: int | None = None) -> bool:
+    """True once it is `hour` (default CLEANUP_NOT_BEFORE_HOUR) or later in CLEANUP_TIMEZONE."""
     try:
         from zoneinfo import ZoneInfo
         local = (now or datetime.now(ZoneInfo(CLEANUP_TIMEZONE))).astimezone(ZoneInfo(CLEANUP_TIMEZONE))
     except Exception:
         local = now or datetime.now()
-    return local.hour >= CLEANUP_NOT_BEFORE_HOUR
+    return local.hour >= (CLEANUP_NOT_BEFORE_HOUR if hour is None else hour)
 
 
 def _safe_original(path: str, media_root: str, converted: str | None) -> bool:
@@ -82,6 +82,18 @@ def _safe_original(path: str, media_root: str, converted: str | None) -> bool:
     if not _ORIGINAL_NAME.match(os.path.basename(real)):
         return False
     return not converted or real != os.path.realpath(converted)
+
+
+def _safe_replaced(path: str, media_root: str, current: str | None) -> bool:
+    """A file the backfill replaced: under the media directory, an .mp4, and not the
+    file the row plays now."""
+    real = os.path.realpath(path)
+    root = os.path.realpath(media_root)
+    if os.path.commonpath([real, root]) != root or real == root:
+        return False
+    if not real.lower().endswith(".mp4"):
+        return False
+    return not current or real != os.path.realpath(current)
 
 
 def sweep_originals(session_factory, media_model, media_root: str,
@@ -112,6 +124,30 @@ def sweep_originals(session_factory, media_model, media_root: str,
                     out["skipped"] += 1
                     continue
             m.original_path, m.original_expires = None, None
+            out["removed"] += 1
+        # Files the library backfill replaced (kept for the same time as an original).
+        rows = db.query(media_model).filter(
+            media_model.replaced_expires.isnot(None), media_model.replaced_expires <= now,
+            media_model.replaced_path.isnot(None), media_model.status == "ready").all()
+        for m in rows:
+            out["checked"] += 1
+            path = m.replaced_path
+            if os.path.lexists(path):
+                in_use = db.query(media_model.id).filter(
+                    media_model.filepath == path).first() is not None
+                if in_use or not _safe_replaced(path, media_root, m.filepath):
+                    log.warning("Media %s: not removing a replaced file (%s)", m.id,
+                                "still in use" if in_use else "outside the media directory")
+                    m.replaced_expires = None
+                    out["skipped"] += 1
+                    continue
+                try:
+                    os.remove(path)
+                except OSError as e:
+                    log.warning("Media %s: could not remove its replaced file: %s", m.id, e)
+                    out["skipped"] += 1
+                    continue
+            m.replaced_path, m.replaced_expires = None, None
             out["removed"] += 1
         db.commit()
     finally:

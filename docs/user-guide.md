@@ -192,6 +192,18 @@ Pick the mode per channel with the **Playout** menu on the channel (or set the s
 
 **`STREAM_ENGINE` defaults to `encode`** (in the code, in `docker-compose.yml` and in `.env.example`), so a plain first start matches this: every channel keeps live-encoding (including new uploads) until the existing library has been stamped. After the library backfill, switch the station default (or selected Standard channels) to `auto`.
 
+### Preparing the existing library (one time, opt-in)
+
+Older uploads have no stamp, so they keep their live encode until the library is prepared. In the Library tab, **Prepare library for copy playout** (or `docker compose exec backend python -m app.backfill` on the server) goes through every ready video, one file at a time at the lowest CPU priority, and nothing runs until you start it. Start with a **dry run** (the default in the dialog; `--dry-run`): it only reports what would happen.
+
+- A video already in the station format (which includes H.264 **High @ 3.1**) is **stamped in place**: its picture hash is recorded and the file is not rewritten. `--stamp-only` does only this, and takes only true High @ 3.1 files. A file at another profile or level (for example High @ 3.2) counts as off-format and is re-encoded.
+- Any other video gets a **new file beside the old one**. The new file must pass the same checks as an upload; then the library entry points at it. The old file is kept for `KEEP_ORIGINALS_DAYS` (14) and removed by the same light cleanup as upload originals.
+- Every video gets a picture hash. A video whose picture matches another is only **flagged** as a possible duplicate (Keep anyway or Remove, as for uploads); nothing is removed.
+- A Filler clip within 15 frames of a whole number of segments is padded or trimmed; one further off is left as it is, with the soft length note. Music is not touched.
+- A file that cannot be read or fails the checks is left exactly as it was and listed; it is skipped until you run with `--retry-failed`.
+- It waits while an upload is converting or the machine is busy, pauses between files, and a real run does not start before 5 AM Eastern (`--not-before-hour`). `--limit N` and `--max-minutes N` run it in slices, and it carries on from where it stopped. Running channels keep playing what they loaded; they pick up the new files when restarted.
+- **Undo:** `python -m app.backfill --rollback` (or `--rollback --id N`) points replaced videos back at the kept originals and clears the stamps, so those videos are live-encoded again. Setting `STREAM_ENGINE=encode` also switches copy playout off at once.
+
 A list that is all stamped or all unstamped runs in one ffmpeg without restarts. A mixed list changes over where the kind changes (the stream carries on and viewers keep watching). In `auto`, if a copy run fails, those videos are encoded live until the channel is restarted; the log says so. Copy playout applies to Standard channels only; Separate audio and Mixed channels, and anything with the on-screen overlay, keep encoding live. Standard-channel live encode uses the same H.264 profile, level, pixels and sound as a normalized file, so a copy/encode join differs only in timestamps.
 
 ## Stream logs

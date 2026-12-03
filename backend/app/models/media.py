@@ -49,3 +49,12 @@ class Media(Base):
     duplicate_ok = Column(Boolean, nullable=False, default=False, server_default="false")
     original_expires = Column(Float, nullable=True)
     note = Column(String, nullable=True)
+
+    # Library backfill (services/backfill.py). backfilled_at: when the one-time backfill
+    # stamped or replaced this file. replaced_path: the file the backfill replaced, kept
+    # until replaced_expires (epoch seconds) so it can be put back; backfill_error: why
+    # the backfill left this file alone (it is skipped until retried).
+    backfilled_at = Column(Float, nullable=True)
+    replaced_path = Column(String, nullable=True)
+    replaced_expires = Column(Float, nullable=True)
+    backfill_error = Column(String, nullable=True)
