@@ -1,0 +1,293 @@
+"""Copy playout for Standard channels: mode selection, fallback, and real ffmpeg HLS output.
+Pictures are generated test patterns, no real media."""
+import base64
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+import pytest
+
+_TMP = tempfile.mkdtemp(prefix="reztv-playout-test-")
+os.environ.setdefault("DATABASE_URL", f"sqlite:///{_TMP}/test.db")
+os.environ.setdefault("ADMIN_PASSWORD", "test-password")
+os.environ.setdefault("SESSION_SECRET", "test-session-secret")
+os.environ.setdefault("MEDIA_PATH", f"{_TMP}/media")
+os.environ.setdefault("HLS_PATH", f"{_TMP}/hls")
+os.environ.setdefault("LOG_PATH", f"{_TMP}/logs")
+os.environ.setdefault("BACKUP_PATH", f"{_TMP}/backups")
+
+from fastapi.testclient import TestClient  # noqa: E402
+
+from app import main  # noqa: E402
+from app.models.media import Media  # noqa: E402
+from app.models.playlist import Playlist  # noqa: E402
+from app.services import hls  # noqa: E402
+
+AUTH = {"Authorization": "Basic " + base64.b64encode(
+    f"{main.ADMIN_USERNAME}:{main.ADMIN_PASSWORD}".encode()).decode()}
+needs_ffmpeg = pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg not installed")
+
+
+def src(files, stamped, engine="", **kw):
+    return hls._normalize_source({"mode": "standard", "video": files,
+                                  "video_stamped": stamped, "engine": engine, **kw})
+
+
+def kinds(runs):
+    return [(r["engine"], r["files"]) for r in runs]
+
+
+# ---- mode selection --------------------------------------------------------
+def test_all_stamped_is_one_copy_run_that_loops():
+    runs = hls.plan_runs(src(["a", "b"], [True, True]), "auto")
+    assert kinds(runs) == [("copy", ["a", "b"])]
+    assert runs[0]["fallbacks"] == []
+
+
+def test_all_unstamped_is_one_encode_run_and_every_file_is_noted():
+    runs = hls.plan_runs(src(["a", "b"], [False, False]), "auto")
+    assert kinds(runs) == [("encode", ["a", "b"])]
+    assert [f for f, _ in runs[0]["fallbacks"]] == ["a", "b"]
+
+
+def test_mixed_list_splits_into_runs_only_where_the_kind_changes():
+    runs = hls.plan_runs(src(list("abcde"), [True, True, False, False, True]), "auto")
+    assert kinds(runs) == [("copy", ["a", "b"]), ("encode", ["c", "d"]), ("copy", ["e"])]
+    assert [f for f, _ in runs[1]["fallbacks"]] == ["c", "d"]
+
+
+def test_encode_mode_never_copies_and_has_no_fallback_noise():
+    runs = hls.plan_runs(src(["a", "b"], [True, True]), "encode")
+    assert kinds(runs) == [("encode", ["a", "b"])] and runs[0]["fallbacks"] == []
+
+
+def test_copy_mode_still_encodes_what_cannot_be_copied():
+    runs = hls.plan_runs(src(["a", "b"], [True, False]), "copy")
+    assert kinds(runs) == [("copy", ["a"]), ("encode", ["b"])]
+
+
+def test_list_without_stamp_info_is_encoded_as_before():
+    # A plain list (older callers, tests) carries no stamps: nothing is copied.
+    s = hls._normalize_source(["a", "b"])
+    assert kinds(hls.plan_runs(s, "auto")) == [("encode", ["a", "b"])]
+    # A short stamp list never reads past its end.
+    assert kinds(hls.plan_runs(src(["a", "b"], [True]), "auto")) == [("copy", ["a"]), ("encode", ["b"])]
+
+
+def test_files_that_failed_to_copy_are_encoded():
+    runs = hls.plan_runs(src(["a", "b"], [True, True]), "auto", blocked={"b"})
+    assert kinds(runs) == [("copy", ["a"]), ("encode", ["b"])]
+    assert runs[1]["fallbacks"] == [("b", "copy failed earlier")]
+
+
+def test_empty_list_has_no_runs():
+    assert hls.plan_runs(src([], []), "auto") == []
+
+
+def test_channel_setting_beats_station_default(monkeypatch):
+    monkeypatch.delenv("STREAM_ENGINE", raising=False)
+    assert hls.effective_engine(src(["a"], [True])) == "auto"
+    monkeypatch.setenv("STREAM_ENGINE", "encode")
+    assert hls.effective_engine(src(["a"], [True])) == "encode"
+    assert hls.effective_engine(src(["a"], [True], engine="copy")) == "copy"
+    assert hls.effective_engine(src(["a"], [True], engine="bogus")) == "encode"
+    monkeypatch.setenv("STREAM_ENGINE", "nonsense")
+    assert hls.station_engine() == "auto"
+
+
+def test_copy_command_copies_and_matches_the_encode_output_options(tmp_path):
+    cp = hls._build_copy_cmd(tmp_path / "l.txt", tmp_path, tmp_path / "i.m3u8")
+    en = hls._build_cmd(tmp_path / "l.txt", tmp_path, tmp_path / "i.m3u8")
+    assert cp[cp.index("-c") + 1] == "copy"
+    assert "libx264" not in cp and "-af" not in cp and "-vf" not in cp
+    assert cp[cp.index("-stream_loop") + 1] == "-1"
+    assert hls._build_copy_cmd(tmp_path / "l.txt", tmp_path, tmp_path / "i.m3u8",
+                               loop=False)[cp.index("-stream_loop") + 1] == "0"
+    # Same HLS muxer options, so copy and encode runs can follow each other.
+    tail = hls._hls_out(tmp_path, tmp_path / "i.m3u8")
+    assert cp[-len(tail):] == tail and en[-len(tail):] == tail
+    assert cp[cp.index("-hls_time") + 1] == str(hls.hls_time()) == "4"
+
+
+# ---- channel setting and stamps from the database ---------------------------
+@pytest.fixture
+def db():
+    d = main.SessionLocal()
+    for m in (Media, Playlist):
+        d.query(m).delete()
+    d.commit()
+    yield d
+    for m in (Media, Playlist):
+        d.query(m).delete()
+    d.commit()
+    d.close()
+
+
+def _media(db, tmp_path, name, stamp, status="ready", exists=True):
+    p = tmp_path / name
+    if exists:
+        p.write_bytes(b"x")
+    m = Media(filename=name, original_filename=name, filepath=str(p), folder="Programs",
+              status=status, spec_stamp=stamp)
+    db.add(m)
+    db.commit()
+    return m
+
+
+def test_loader_marks_only_files_stamped_with_the_current_spec(db, tmp_path):
+    now = main.ingest_spec_stamp()
+    good = _media(db, tmp_path, "good.mp4", now)
+    old = _media(db, tmp_path, "old.mp4", "someone-elses-spec")
+    none = _media(db, tmp_path, "none.mp4", None)
+    gone = _media(db, tmp_path, "gone.mp4", now, exists=False)
+    p = Playlist(name="c", mode="standard", engine="copy")
+    p.media_items = [good, old, none, gone]
+    db.add(p)
+    db.commit()
+    got = main.playlist_files_loader(p.id)()
+    assert got["engine"] == "copy"
+    assert got["video_stamped"] == [True, False, False, False]
+    assert [os.path.basename(f) for f in got["video"]] == ["good.mp4", "old.mp4", "none.mp4", "gone.mp4"]
+
+
+def test_engine_setting_api(db, monkeypatch):
+    monkeypatch.setattr(main, "restart_if_running", lambda db, p: None)
+    monkeypatch.delenv("STREAM_ENGINE", raising=False)
+    c = TestClient(main.app)
+    made = c.post("/playlists", headers=AUTH, json={"name": "Ch"}).json()
+    assert made["engine"] is None and made["engine_effective"] == "auto"
+    r = c.put(f"/playlists/{made['id']}", headers=AUTH, json={"engine": "encode"}).json()
+    assert r["engine"] == "encode" and r["engine_effective"] == "encode"
+    assert c.put(f"/playlists/{made['id']}", headers=AUTH, json={"engine": "turbo"}).status_code == 422
+    assert c.post("/playlists", headers=AUTH, json={"name": "Bad", "engine": "turbo"}).status_code == 422
+    r = c.put(f"/playlists/{made['id']}", headers=AUTH, json={"engine": ""}).json()
+    assert r["engine"] is None and r["engine_effective"] == "auto"
+
+
+def test_changing_engine_restarts_a_standard_channel_that_is_on_air(db, monkeypatch):
+    seen = []
+    monkeypatch.setattr(main, "restart_if_running", lambda db, p: seen.append(p.id))
+    c = TestClient(main.app)
+    pid = c.post("/playlists", headers=AUTH, json={"name": "Ch"}).json()["id"]
+    c.put(f"/playlists/{pid}", headers=AUTH, json={"engine": "copy"})
+    c.put(f"/playlists/{pid}", headers=AUTH, json={"engine": "copy"})     # no change, no restart
+    assert seen == [pid]
+
+
+# ---- real ffmpeg: HLS output of copy runs and the fallback ------------------
+def _clip(path, secs=8, hue=0, size="320x240"):
+    """A station-format clip: keyframe every 2 s, AAC 44.1k stereo, faststart."""
+    subprocess.run(
+        ["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-y",
+         "-f", "lavfi", "-i", f"testsrc2=size={size}:rate=30:duration={secs},hue=h={hue}",
+         "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=44100:duration={secs}",
+         "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-g", "60",
+         "-keyint_min", "60", "-sc_threshold", "0", "-force_key_frames", "expr:gte(t,n_forced*2)",
+         "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2", "-shortest",
+         "-movflags", "+faststart", str(path)], check=True)
+
+
+def _durations(m3u8: Path) -> list[float]:
+    return [float(x) for x in re.findall(r"#EXTINF:([\d.]+)", m3u8.read_text())]
+
+
+def _wait(cond, timeout):
+    end = time.time() + timeout
+    while time.time() < end:
+        if cond():
+            return True
+        time.sleep(0.25)
+    return False
+
+
+def _channel(tmp_path, monkeypatch, pid, source):
+    monkeypatch.setattr(hls, "HLS_PATH", str(tmp_path / "hls"))
+    monkeypatch.setattr(hls, "LOG_PATH", str(tmp_path / "logs"))
+    return hls._Channel(pid, lambda: source), tmp_path / "hls" / f"playlist_{pid}" / "index.m3u8", \
+        tmp_path / "logs" / f"channel_{pid}.log"
+
+
+@needs_ffmpeg
+def test_copy_run_makes_aligned_segments_without_encoding(tmp_path, monkeypatch):
+    a, b = tmp_path / "a.mp4", tmp_path / "b.mp4"
+    _clip(a, hue=0)
+    _clip(b, hue=90)
+    ch, m3u8, log = _channel(tmp_path, monkeypatch, 9101,
+                             src([str(a), str(b)], [True, True], engine="auto"))
+    ch.start()
+    try:
+        assert _wait(lambda: m3u8.exists() and len(_durations(m3u8)) >= 4, 40)
+        body = m3u8.read_text()       # read while on air: stopping ffmpeg can cut a write short
+    finally:
+        ch.stop()
+    assert ch.run_engine == "copy" and ch.runs_n == 1
+    text = log.read_text()
+    assert "this run: copy (2 files)" in text and "Live encode" not in text
+    durs = [float(x) for x in re.findall(r"#EXTINF:([\d.]+)", body)]
+    # 8 s clips with a keyframe every 2 s cut into exact 4 s segments (a copy cannot cut elsewhere).
+    assert all(abs(d - 4.0) < 0.1 for d in durs[:4]), durs
+    # One ffmpeg plays both clips: only the start-of-run marker, no break at the clip join.
+    assert "#EXT-X-DISCONTINUITY" not in body.split("segment_000.ts", 1)[1], body
+
+
+@needs_ffmpeg
+def test_stamped_then_unstamped_clip_switch_engines_on_one_playlist(tmp_path, monkeypatch):
+    a, b = tmp_path / "a.mp4", tmp_path / "b.mp4"
+    _clip(a, secs=4, hue=0)
+    _clip(b, secs=4, hue=90)
+    ch, m3u8, log = _channel(tmp_path, monkeypatch, 9102,
+                             src([str(a), str(b)], [True, False], engine="auto"))
+    ch.start()
+    try:
+        assert _wait(lambda: "Live encode for b.mp4" in (log.read_text() if log.exists() else ""), 30)
+        assert _wait(lambda: log.exists() and log.read_text().count("starting ffmpeg") >= 3, 40)
+        body = m3u8.read_text()
+    finally:
+        ch.stop()
+    text = log.read_text()
+    assert ch.runs_n == 2
+    assert "this run: copy (1 files)" in text and "this run: encode (1 files)" in text
+    assert "Live encode for b.mp4: not stamped with the current station spec" in text
+    assert "#EXT-X-DISCONTINUITY" in body            # the join is marked, the playlist carries on
+    seqs = [int(x) for x in re.findall(r"segment_(\d+)\.ts", body)]
+    assert seqs == sorted(seqs) and len(set(seqs)) == len(seqs)    # numbering continues, no restarts at 0
+
+
+@needs_ffmpeg
+def test_failed_copy_falls_back_to_live_encode(tmp_path, monkeypatch):
+    a = tmp_path / "a.mp4"
+    _clip(a, secs=4)
+    monkeypatch.setattr(hls, "_build_copy_cmd",
+                        lambda *args, **kw: [hls.FFMPEG_BIN, "-v", "quiet", "-i", "/nonexistent.mp4",
+                                             "-f", "null", "-"])
+    ch, m3u8, log = _channel(tmp_path, monkeypatch, 9103, src([str(a)], [True], engine="auto"))
+    ch.start()
+    try:
+        assert _wait(lambda: m3u8.exists() and len(_durations(m3u8)) >= 1, 40)
+    finally:
+        ch.stop()
+    text = log.read_text()
+    assert "Copy failed" in text and "use live encode" in text
+    assert "this run: encode (1 files)" in text
+    assert ch.copy_blocked == {str(a)}
+
+
+@needs_ffmpeg
+def test_copy_mode_retries_copy_instead_of_switching_to_encode(tmp_path, monkeypatch):
+    a = tmp_path / "a.mp4"
+    _clip(a, secs=4)
+    monkeypatch.setattr(hls, "_build_copy_cmd",
+                        lambda *args, **kw: [hls.FFMPEG_BIN, "-v", "quiet", "-i", "/nonexistent.mp4",
+                                             "-f", "null", "-"])
+    monkeypatch.setattr(hls, "BACKOFF_START", 0.2)
+    ch, m3u8, log = _channel(tmp_path, monkeypatch, 9104, src([str(a)], [True], engine="copy"))
+    ch.start()
+    try:
+        assert _wait(lambda: log.exists() and log.read_text().count("starting ffmpeg") >= 3, 20)
+    finally:
+        ch.stop()
+    assert ch.copy_blocked == set() and "this run: encode" not in log.read_text()

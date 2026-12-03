@@ -56,6 +56,10 @@ class Playlist(Base):
                                server_default=str(DEFAULT_REPEAT_GAP_TRACKS))
     repeat_gap_minutes = Column(Integer, nullable=False, default=DEFAULT_REPEAT_GAP_MINUTES,
                                 server_default=str(DEFAULT_REPEAT_GAP_MINUTES))
+    # Standard channels: how video goes on air. "auto" copies files already in station
+    # format and live-encodes the rest; "copy" and "encode" force one way. NULL = the
+    # station default (STREAM_ENGINE, auto unless set).
+    engine = Column(String, nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now())
 
     media_items = relationship(

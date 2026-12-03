@@ -933,6 +933,11 @@
             <div>
               <button onclick="editChannelName(${p.id})">Edit Name</button>
               <button onclick="changeMode(${p.id}, '${p.mode}')">Change Mode</button>
+              ${p.mode === "standard" ? `<label title="auto: files already in station format are copied (no encoding), everything else is encoded live. copy: same, but a failing copy is retried instead of switched to encoding. encode: always encode live." style="font-size:0.85rem;">
+                Playout <select onchange="setEngine(${p.id}, this.value)">
+                  <option value="" ${p.engine ? "" : "selected"}>station default (${p.engine_effective})</option>
+                  ${["auto", "copy", "encode"].map(e => `<option value="${e}" ${p.engine === e ? "selected" : ""}>${e}</option>`).join("")}
+                </select></label>` : ""}
               ${mixed ? `<button onclick="editFiller(${p.id})">Filler Settings</button>` : ""}
               ${separate ? `<label title="Shows the clip's media ID bottom left and the song title bottom right while the music playlist plays" style="font-size:0.85rem;">
                 <input type="checkbox" ${p.show_overlay ? "checked" : ""} onchange="setOverlay(${p.id}, this.checked)"> On-screen ID &amp; song</label>` : ""}
@@ -978,6 +983,16 @@
         body: JSON.stringify({ filler_folder: folder, filler_minutes: parseInt(form.elements.minutes.value, 10) || 30 })
       });
       if (!res.ok) alert("Failed to save filler settings: " + errText(res, await readJson(res), "error"));
+      loadPlaylists();
+    }
+
+    async function setEngine(id, value) {
+      const res = await fetch(`${API}/playlists/${id}`, {
+        method: "PUT",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ engine: value })
+      });
+      if (!res.ok) alert("Failed to change the playout mode: " + errText(res, await readJson(res), "error"));
       loadPlaylists();
     }
 

@@ -178,6 +178,18 @@ Each line of the log starts a run with the channel's mode and how many videos (a
 
 A channel re-encodes its picture live, which is the main cost. A Separate audio channel uses about the same CPU as a Standard one: it reads one extra audio file and encodes the same single sound track. The code default is 720p. On a 4-core server, plan on about one 1080p live-encode channel per core, or a little more headroom at the 720p default. The optional `STREAM_AUDIO_LOUDNORM=true` setting evens out music volume again live; it is off by default because music is already evened out when it is uploaded.
 
+### Copy playout (Standard channels)
+
+A Standard channel can skip the live encode for videos that are already in the station format. Every upload is checked and stamped when it is converted; a video whose stamp matches today's station settings (`STATION_RESOLUTION`, `STATION_FPS`, `STATION_HLS_TIME`) is copied straight into the stream, which uses almost no CPU. Anything unstamped (older uploads, or files from before the station settings changed) is encoded live exactly as before.
+
+Pick the mode per channel with the **Playout** menu on the channel (or set the station default with `STREAM_ENGINE`):
+
+- **auto** (default): copy stamped videos, encode the rest.
+- **copy**: the same, but if a copy fails it is retried rather than switched to encoding.
+- **encode**: always encode live (the old behaviour).
+
+A list that is all stamped or all unstamped runs in one ffmpeg without restarts. A mixed list changes over where the kind changes (the stream carries on and viewers keep watching). In `auto`, if a copy run fails, those videos are encoded live until the channel is restarted; the log says so. Copy playout applies to Standard channels only; Separate audio and Mixed channels, and anything with the on-screen overlay, keep encoding live.
+
 ## Stream logs
 
 Each channel writes its stream log to `logs/channel_<ID>.log` in the RezTV folder on the server. Logs are capped at 1 MB each (change with `STREAM_LOG_MAX_KB` in `.env`), and the two previous logs are kept as `.log.1` and `.log.2`.
