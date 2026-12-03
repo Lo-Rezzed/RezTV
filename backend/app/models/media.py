@@ -17,7 +17,7 @@ class Media(Base):
     # Conversion: pending -> converting -> ready | failed. Only "ready" media can be streamed.
     status = Column(String, nullable=False, default="pending", server_default="ready")
     error = Column(String, nullable=True)
-    original_path = Column(String, nullable=True)   # uploaded file, kept only if KEEP_ORIGINALS
+    original_path = Column(String, nullable=True)   # uploaded file, kept until original_expires
     created_at = Column(DateTime(timezone=True), server_default=func.now())
     # Audio rotation: a disabled track stays in the library and on channel lists but
     # is skipped when choosing what to play.
@@ -40,3 +40,12 @@ class Media(Base):
     # Station spec the stored file was verified against (see ingest.spec_stamp);
     # NULL = not verified (older uploads). Copy playout trusts only verified files.
     spec_stamp = Column(String, nullable=True)
+    # Upload policies. A possible duplicate (same decoded picture as another library
+    # video) is accepted and flagged; "Keep anyway" sets duplicate_ok. original_expires
+    # is when the kept original may be removed (epoch seconds; NULL = never touched).
+    # note is a soft, informational note (for example a Filler clip's length).
+    duplicate_of = Column(Integer, nullable=True)
+    duplicate_name = Column(String, nullable=True)
+    duplicate_ok = Column(Boolean, nullable=False, default=False, server_default="false")
+    original_expires = Column(Float, nullable=True)
+    note = Column(String, nullable=True)

@@ -88,6 +88,10 @@ def clips(tmp_path_factory):
     make("14_index_at_end.mp4", _src(hue=276) + GOOD_V + GOOD_A)   # no faststart
     c["15_not_a_video.mp4"] = d / "15_not_a_video.mp4"
     c["15_not_a_video.mp4"].write_text("this is a text file renamed to .mp4\n")
+    make("17_245_frames.mp4", _src(secs=9, hue=322) + ["-frames:v", "245"] + GOOD_V + GOOD_A
+         + ["-shortest"] + FASTSTART)
+    make("18_224_frames.mp4", _src(secs=8, hue=345) + ["-frames:v", "224"] + GOOD_V + GOOD_A
+         + ["-shortest"] + FASTSTART)
     make("16_236_frames.mp4", _src(secs=8, hue=299) + ["-frames:v", "236"] + GOOD_V + GOOD_A
          + ["-shortest"] + FASTSTART)
     return c
@@ -181,30 +185,20 @@ def test_not_a_video_is_rejected(clips, tmp_path):
     assert res["outcome"] == "rejected" and "not a readable video" in res["reason"]
 
 
-def test_rewrapped_copy_is_a_duplicate_by_picture_not_bytes(clips, tmp_path, monkeypatch):
-    """With DUPLICATE_POLICY=reject, a remuxed copy is caught by picture, not bytes."""
-    monkeypatch.setattr(ingest, "DUPLICATE_POLICY", "reject")
+def test_rewrapped_copy_is_flagged_by_picture_not_bytes_and_still_accepted(clips, tmp_path):
     first = run(clips["01_onspec.mp4"], tmp_path)
     assert (clips["01_onspec.mp4"].read_bytes() != clips["11_duplicate_of_01.mp4"].read_bytes())
-    known = {first["source_hash"]: "01_onspec.mp4"}
+    known = {first["source_hash"]: (7, "01_onspec.mp4")}
     res = run(clips["11_duplicate_of_01.mp4"], tmp_path, known=known)
-    assert res["outcome"] == "rejected" and res["reason"] == "duplicate: same picture as 01_onspec.mp4"
-    assert not res["path"].exists()
-
-
-def test_default_allows_a_rewrapped_copy(clips, tmp_path):
-    """Default is allow, so the same remuxed copy is accepted until Keep anyway lands."""
-    assert ingest.DUPLICATE_POLICY == "allow"
-    first = run(clips["01_onspec.mp4"], tmp_path)
-    res = run(clips["11_duplicate_of_01.mp4"], tmp_path, known={first["source_hash"]: "x"})
-    assert res["outcome"] in ("passed", "normalized")
-    assert res["path"].exists()
+    assert res["outcome"] in ("passed", "normalized")          # never refused for being a copy
+    assert res["duplicate"] == (7, "01_onspec.mp4")
+    assert res["path"].exists() and res["stamp"] == ingest.spec_stamp()
 
 
 def test_different_picture_is_not_a_duplicate(clips, tmp_path):
     first = run(clips["01_onspec.mp4"], tmp_path)
-    res = run(clips["02_ntsc_2997.mp4"], tmp_path, known={first["source_hash"]: "01_onspec.mp4"})
-    assert res["outcome"] == "normalized"
+    res = run(clips["02_ntsc_2997.mp4"], tmp_path, known={first["source_hash"]: (7, "01_onspec.mp4")})
+    assert res["outcome"] == "normalized" and res["duplicate"] is None
 
 
 def test_sparse_keyframes_are_not_remuxed(clips, tmp_path):
@@ -281,11 +275,10 @@ def test_encode_command_forces_closed_gop_keyframes():
 
 
 # ---- through the Converter and the database --------------------------------
-def test_converter_stamps_ready_files_and_fails_rejected_ones(clips, tmp_path, monkeypatch):
+def test_converter_stamps_ready_files_and_flags_copies(clips, tmp_path, monkeypatch):
     from app import main
     from app.models.media import Media
-    monkeypatch.setattr(convert, "KEEP_ORIGINALS", False)
-    monkeypatch.setattr(ingest, "DUPLICATE_POLICY", "reject")
+    monkeypatch.setattr(convert, "KEEP_ORIGINALS_DAYS", 0)
     db = main.SessionLocal()
     db.query(Media).delete()
     db.commit()
@@ -311,8 +304,10 @@ def test_converter_stamps_ready_files_and_fails_rejected_ones(clips, tmp_path, m
     assert ok.status == "ready" and ok.outcome == "passed" and ok.changes is None
     assert main.media_public(hd)["verified"] is True
     assert main.media_public(hd)["outcome"] == "normalized"
-    assert dup.status == "failed" and dup.outcome == "rejected" and "duplicate" in dup.error
-    assert dup.spec_stamp is None and os.path.exists(dup.original_path) and not os.path.exists(dup.filepath)
+    # A copy is accepted and flagged, pointing at the first one; it is not refused.
+    assert dup.status == "ready" and dup.duplicate_of == ok.id and not dup.duplicate_ok
+    assert main.media_public(dup)["duplicate"] == {"of": ok.id, "name": ok.original_filename}
+    assert main.media_public(ok)["duplicate"] is None
     # Damaged packets that ffmpeg still exits 0 on are re-encoded, not rejected.
     assert damaged.status == "ready" and damaged.outcome == "normalized"
     assert "re-encoded after decode warnings" in json.loads(damaged.changes)
@@ -396,3 +391,54 @@ def test_preview_raises_on_packet_timeout(clips, monkeypatch):
     monkeypatch.setattr(ingest, "_run", boom)
     with pytest.raises(subprocess.TimeoutExpired):
         ingest.preview(str(clips["01_onspec.mp4"]))
+
+
+# ---- filler length policy: silent fix up to 15 frames, soft note beyond, never a reject ----
+FILLER = "Archillite-Filler"
+SEG = convert.FPS * 4
+
+
+@pytest.mark.parametrize("name,frames_in,frames_out", [
+    ("08_239_frames.mp4", 239, SEG * 2),    # pad 1 frame (repeat the last picture)
+    ("16_236_frames.mp4", 236, SEG * 2),    # pad 4
+    ("17_245_frames.mp4", 245, SEG * 2),    # trim 5
+])
+def test_filler_clip_within_15_frames_is_silently_aligned(clips, tmp_path, name, frames_in, frames_out):
+    assert facts(clips[name])["frames"] == frames_in
+    res = run(clips[name], tmp_path, folder=FILLER)
+    assert res["outcome"] == "passed" and res["changes"] == [] and res["note"] is None  # silent
+    out = facts(res["path"])
+    assert out["frames"] == frames_out
+    assert abs(out["audio"]["duration"] - frames_out / FPS) < 0.1
+    assert res["stamp"] == ingest.spec_stamp()
+    assert_on_spec(res["path"])
+
+
+@pytest.mark.parametrize("name,frames", [("18_224_frames.mp4", 224), ("12_long_15s.mp4", 450),
+                                         ("01_onspec.mp4", 180)])
+def test_filler_clip_further_off_plays_as_is_with_a_soft_note(clips, tmp_path, name, frames):
+    res = run(clips[name], tmp_path, folder=FILLER)
+    assert res["outcome"] == "passed"                       # never rejected or held for length
+    assert facts(res["path"])["frames"] == frames           # not trimmed, padded or stretched
+    assert res["note"] and "plays as it is" in res["note"]
+    assert_on_spec(res["path"])
+
+
+def test_aligned_filler_and_other_folders_are_left_alone(clips, tmp_path):
+    res = run(clips["12_long_15s.mp4"], tmp_path, folder=FILLER)  # 450 frames: note only
+    assert res["plan"] == "remux"
+    for name, frames in (("08_239_frames.mp4", 239), ("17_245_frames.mp4", 245)):
+        res = run(clips[name], tmp_path, folder="Programs")
+        assert res["note"] is None and facts(res["path"])["frames"] == frames
+
+
+def test_length_policy_numbers():
+    from app.services import policies
+    lp = lambda n, f=FILLER: policies.length_policy(n, f)  # noqa: E731
+    assert lp(SEG * 2) == {"target": None, "note": None}
+    assert lp(SEG * 2 - 15)["target"] == SEG * 2 and lp(SEG * 2 + 15)["target"] == SEG * 2
+    assert lp(SEG * 2 - 16)["target"] is None and "plays as it is" in lp(SEG * 2 - 16)["note"]
+    assert lp(SEG * 2 - 16)["note"]
+    assert lp(SEG - 1)["target"] == SEG
+    assert lp(0) == {"target": None, "note": None}
+    assert policies.length_policy(SEG * 2 - 3, "Programs") == {"target": None, "note": None}

@@ -81,9 +81,10 @@ Every upload is converted to one station format so channels play smoothly. The d
 | `STATION_LOUDNORM` | `true` | Evens out volume between videos |
 | `STATION_LOUDNORM_TARGET` | `-16` | Loudness target in LUFS |
 | `GIF_MIN_SECONDS` | `30` | Short GIFs loop until they last this long |
-| `KEEP_ORIGINALS` | `false` | `true` keeps each original upload as well as the converted file |
+| `KEEP_ORIGINALS_DAYS` | `14` | Each original upload is kept this many days after it is converted, then removed by a light cleanup (`0` removes it at once). Replaces `KEEP_ORIGINALS` |
 | `LOUDNORM_OFF_FOLDERS` | `*filler` | Folders (comma-separated, `*` wildcard, not case-sensitive) whose volume is not evened out, such as ambient Filler |
-| `DUPLICATE_POLICY` | `allow` | `allow` accepts a video whose picture is already in the library; `reject` refuses it |
+| `ALIGN_LENGTH_FOLDERS` | `*filler` | Folders (comma-separated, `*` wildcard) where a clip within 15 frames of a whole number of HLS segments is quietly padded or trimmed to it |
+| `CLEANUP_NOT_BEFORE_HOUR`, `CLEANUP_TIMEZONE` | `5`, `America/New_York` | The cleanup of expired originals never runs before this hour of the day in that time zone |
 | `CONVERT_MAXRATE_KBPS` | `4500` | Caps video bitrate spikes so viewers on slow links keep up (`0` turns the cap off) |
 | `INGEST_PREVIEW_TIMEOUT` | `15` | Seconds the admin upload page may spend checking a file; if this elapses the file is still saved and queued |
 | `CONVERT_SKIP_MATCHING` | `true` | Uploads already in the station format (including a constant frame rate of exactly `STATION_FPS`) are copied, not re-encoded |
