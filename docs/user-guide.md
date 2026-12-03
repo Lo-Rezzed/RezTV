@@ -184,11 +184,13 @@ A Standard channel can skip the live encode for videos that are already in the s
 
 Pick the mode per channel with the **Playout** menu on the channel (or set the station default with `STREAM_ENGINE`):
 
-- **auto** (default): copy stamped videos, encode the rest.
+- **auto** (the code default): copy stamped videos, encode the rest.
 - **copy**: the same, but if a copy fails it is retried rather than switched to encoding.
 - **encode**: always encode live (the old behaviour).
 
-A list that is all stamped or all unstamped runs in one ffmpeg without restarts. A mixed list changes over where the kind changes (the stream carries on and viewers keep watching). In `auto`, if a copy run fails, those videos are encoded live until the channel is restarted; the log says so. Copy playout applies to Standard channels only; Separate audio and Mixed channels, and anything with the on-screen overlay, keep encoding live.
+**Deploy this with `STREAM_ENGINE=encode` first**, so every channel keeps live-encoding (including new uploads) until the existing library has been stamped. After the library backfill, switch the station default (or selected Standard channels) to `auto`.
+
+A list that is all stamped or all unstamped runs in one ffmpeg without restarts. A mixed list changes over where the kind changes (the stream carries on and viewers keep watching). In `auto`, if a copy run fails, those videos are encoded live until the channel is restarted; the log says so. Copy playout applies to Standard channels only; Separate audio and Mixed channels, and anything with the on-screen overlay, keep encoding live. Standard-channel live encode uses the same H.264 profile, level, pixels and sound as a normalized file, so a copy/encode join differs only in timestamps.
 
 ## Stream logs
 

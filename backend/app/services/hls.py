@@ -134,17 +134,30 @@ def _hls_out(stream_dir: Path, output_m3u8: Path) -> list[str]:
     ]
 
 
+def _standard_encode_parts() -> tuple[str, list[str], list[str]]:
+    """Picture filter, x264 args and audio codec args for Standard-channel live
+    encode. Taken from convert so they match the normalizer (High @ 3.1, same
+    pixels and sound). Overlay / separate-audio still use _VIDEO_OUT (Main,
+    zerolatency) and are not changed here."""
+    from app.services import convert as C
+    return C.station_vfilter(), C.station_x264_args(), C.station_audio_codec_args()
+
+
 def _build_cmd(concat_file: Path, stream_dir: Path, output_m3u8: Path,
                loop: bool = True) -> list[str]:
     """Standard channel: each video plays with its own sound.
-    loop=False plays the list once and exits (a program slot on a mixed channel)."""
+    loop=False plays the list once and exits (a program slot on a mixed channel).
+    Live encode uses the same H.264 profile, level, pixels and audio as a
+    normalized file, so a copy/encode join differs only in timestamps."""
+    vf, x264, audio = _standard_encode_parts()
     return [
         FFMPEG_BIN, "-hide_banner", "-loglevel", "warning",
         "-re", "-f", "concat", "-safe", "0", "-stream_loop", "-1" if loop else "0",
         "-i", str(concat_file),
-        *_VIDEO_OUT,
+        "-vf", vf,
+        *x264,
         "-af", "aresample=44100",
-        *_AUDIO_OUT,
+        *audio,
         *_hls_out(stream_dir, output_m3u8),
     ]
 

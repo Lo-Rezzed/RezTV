@@ -272,6 +272,45 @@ def build_audio_fix_command(src: str, dst: str, info: dict, folder: str | None =
     return cmd + [dst]
 
 
+# H.264 High @ level 3.1 is what the normalizer writes for the station picture
+# (720p30 sits at the edge of 3.1). Live Standard-channel encode uses the same
+# profile, level, pixels and sound so a copy/encode join differs only in timestamps.
+X264_PROFILE = "high"
+X264_LEVEL = "3.1"
+AUDIO_RATE = 44100
+AUDIO_BITRATE = "128k"
+AUDIO_CHANNELS = 2
+
+
+def station_vfilter(pad_frames: int = 0) -> str:
+    """Scale and pad to the station size, square pixels, constant fps, yuv420p."""
+    extra = (f",tpad=stop_mode=clone:stop_duration={pad_frames / FPS:.6f}"
+             if pad_frames > 0 else "")
+    return (f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease:flags=lanczos,"
+            f"pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,"
+            f"fps={FPS}{extra},format=yuv420p")
+
+
+def station_x264_args() -> list[str]:
+    """libx264 options shared by the normalizer and Standard-channel live encode."""
+    kf = keyframe_interval()
+    gop = FPS * kf
+    args = ["-c:v", "libx264", "-preset", CONVERT_PRESET, "-crf", str(CONVERT_CRF),
+            "-profile:v", X264_PROFILE, "-level:v", X264_LEVEL, "-pix_fmt", "yuv420p"]
+    if CONVERT_MAXRATE_KBPS > 0:
+        args += ["-maxrate", f"{CONVERT_MAXRATE_KBPS}k", "-bufsize", f"{CONVERT_MAXRATE_KBPS * 2}k"]
+    args += ["-g", str(gop), "-keyint_min", str(gop), "-sc_threshold", "0",
+             "-force_key_frames", f"expr:gte(t,n_forced*{kf})",
+             "-flags", "+cgop", "-fps_mode", "cfr"]
+    return args
+
+
+def station_audio_codec_args() -> list[str]:
+    """AAC 44.1 kHz stereo, same bitrate as the normalizer."""
+    return ["-c:a", "aac", "-b:a", AUDIO_BITRATE, "-ar", str(AUDIO_RATE),
+            "-ac", str(AUDIO_CHANNELS)]
+
+
 def _audio_args(has_audio: bool, folder: str | None, length: float | None) -> list[str]:
     """Output sound settings shared by the full and audio-only conversions."""
     filters = []
@@ -280,7 +319,7 @@ def _audio_args(has_audio: bool, folder: str | None, length: float | None) -> li
     filters.append("aresample=44100:async=1:first_pts=0" if length is not None else "aresample=44100")
     if length is not None:
         filters.append("apad")   # a short sound track is padded; -t below cuts to the picture
-    args = ["-af", ",".join(filters), "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2"]
+    args = ["-af", ",".join(filters), *station_audio_codec_args()]
     if length is not None:
         args += ["-t", f"{length:.6f}"]
     return args
@@ -319,23 +358,11 @@ def build_command(src: str, dst: str, info: dict, is_gif: bool, folder: str | No
     has_audio = info["has_audio"] and not is_gif
     if not has_audio:
         cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
-    vf = (f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease:flags=lanczos,"
-          f"pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,"
-          f"fps={FPS}"
-          + (f",tpad=stop_mode=clone:stop_duration={pad_frames / FPS:.6f}" if pad_frames > 0 else "")
-          + ",format=yuv420p")
-    kf = keyframe_interval()
-    gop = FPS * kf
-    cmd += ["-map", "0:v:0", "-map", "0:a:0" if has_audio else "1:a:0", "-vf", vf]
+    cmd += ["-map", "0:v:0", "-map", "0:a:0" if has_audio else "1:a:0",
+            "-vf", station_vfilter(pad_frames)]
     if length is not None and not is_gif:
         cmd += ["-frames:v", str(round(length * FPS))]
-    cmd += ["-c:v", "libx264", "-preset", CONVERT_PRESET, "-crf", str(CONVERT_CRF),
-            "-profile:v", "high", "-pix_fmt", "yuv420p"]
-    if CONVERT_MAXRATE_KBPS > 0:
-        cmd += ["-maxrate", f"{CONVERT_MAXRATE_KBPS}k", "-bufsize", f"{CONVERT_MAXRATE_KBPS * 2}k"]
-    cmd += ["-g", str(gop), "-keyint_min", str(gop), "-sc_threshold", "0",
-            "-force_key_frames", f"expr:gte(t,n_forced*{kf})", "-flags", "+cgop",
-            "-fps_mode", "cfr"]
+    cmd += station_x264_args()
     cmd += _audio_args(has_audio, folder, None if is_gif else length)
     cmd += ["-map_metadata", "-1", "-movflags", "+faststart"]
     if is_gif and loops == -1:

@@ -113,7 +113,86 @@ def test_copy_command_copies_and_matches_the_encode_output_options(tmp_path):
     assert cp[cp.index("-hls_time") + 1] == str(hls.hls_time()) == "4"
 
 
+# ---- live encode matches the normalizer ------------------------------------
+def _opt(cmd, flag):
+    return cmd[cmd.index(flag) + 1] if flag in cmd else None
+
+
+def test_standard_encode_args_match_the_normalizer_target():
+    """One source of truth: Standard live encode uses convert.station_* helpers,
+    the same ones the normalizer's build_command uses. Overlay encode is unchanged."""
+    from app.services import convert as C
+    vf, x264, audio = hls._standard_encode_parts()
+    assert (vf, x264, audio) == (C.station_vfilter(), C.station_x264_args(),
+                                 C.station_audio_codec_args())
+    # The normalizer command is those same args (plus upload-only mapping / loudnorm).
+    norm = C.build_command("a.mp4", "b.mp4", {"has_audio": True}, False, "Filler")
+    assert _opt(norm, "-vf") == vf
+    assert norm[norm.index("-c:v"):norm.index("-af")] == x264
+    assert audio == ["-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2"]
+    assert all(a in norm for a in audio)
+    # Pinned so a copy of a normalized file and a live-encoded one agree at a join.
+    assert _opt(x264, "-profile:v") == "high" and _opt(x264, "-level:v") == "3.1"
+    assert _opt(x264, "-pix_fmt") == "yuv420p" and "setsar=1" in vf
+    assert "-flags" in x264 and x264[x264.index("-flags") + 1] == "+cgop"
+    # Overlay / separate-audio still use the previous Main + zerolatency path.
+    assert _opt(hls._VIDEO_OUT, "-profile:v") == "main"
+    assert "-tune" in hls._VIDEO_OUT and hls._VIDEO_OUT[hls._VIDEO_OUT.index("-tune") + 1] == "zerolatency"
+
+
+@needs_ffmpeg
+def test_copy_and_live_encode_segments_agree_on_the_spec(tmp_path):
+    """A normalized file copied into HLS and the same source live-encoded into HLS
+    have the same profile, level, pixels, SAR and audio. Only timestamps may differ."""
+    from app.services import convert as C, ingest
+    src = tmp_path / "src.mp4"
+    # Slightly off-spec (no forced 2 s keyframes) so live encode has real work to do.
+    subprocess.run(
+        ["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-y",
+         "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=30:duration=4",
+         "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=4",
+         "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+         "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
+         "-shortest", str(src)], check=True)
+    norm = tmp_path / "norm.mp4"
+    res = ingest.process(str(src), str(norm), "Programs")
+    assert res["outcome"] in ("passed", "normalized") and res["stamp"] == ingest.spec_stamp()
+
+    def hls_out(name, cmd_builder, inputs):
+        d = tmp_path / name
+        d.mkdir()
+        lst = d / "list.txt"
+        lst.write_text("".join(f"file '{p}'\n" for p in inputs))
+        subprocess.run(cmd_builder(lst, d, d / "i.m3u8", loop=False),
+                       check=True, capture_output=True)
+        return d / "segment_000.ts"
+
+    copied = hls_out("copy", hls._build_copy_cmd, [norm])
+    encoded = hls_out("enc", hls._build_cmd, [src])
+
+    def facts(path):
+        raw = subprocess.check_output(
+            ["ffprobe", "-v", "error", "-show_entries",
+             "stream=codec_type,codec_name,profile,level,pix_fmt,sample_aspect_ratio,"
+             "width,height,avg_frame_rate,sample_rate,channels,channel_layout",
+             "-of", "json", str(path)])
+        import json
+        streams = {s["codec_type"]: s for s in json.loads(raw)["streams"]}
+        v, a = streams["video"], streams["audio"]
+        return {
+            "v": (v["codec_name"], v["profile"], str(v["level"]), v["pix_fmt"],
+                  v["sample_aspect_ratio"], v["width"], v["height"], v["avg_frame_rate"]),
+            "a": (a["codec_name"], a.get("profile"), str(a["sample_rate"]),
+                  str(a["channels"]), a.get("channel_layout") or "stereo"),
+        }
+    assert facts(copied) == facts(encoded)
+    assert facts(copied)["v"] == ("h264", "High", "31", "yuv420p", "1:1",
+                                  C.WIDTH, C.HEIGHT, "30/1")
+    assert facts(copied)["a"][:4] == ("aac", "LC", "44100", "2")
+
+
 # ---- channel setting and stamps from the database ---------------------------
+
 @pytest.fixture
 def db():
     d = main.SessionLocal()
