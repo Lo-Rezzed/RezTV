@@ -78,7 +78,7 @@ Every upload is converted to one station format so channels play smoothly. The d
 | `STATION_RESOLUTION` | `1280x720` | Size of every video. Others are letterboxed to fit |
 | `STATION_HLS_TIME` | `4` | HLS segment length in seconds. Keyframes are every 2 seconds (every second if you pick an odd number) |
 | `STATION_FPS` | `30` | Frame rate |
-| `STREAM_ENGINE` | `auto` | How Standard channels go on air. `auto` copies videos already verified against the station format (no encoding, almost no CPU) and live-encodes the rest; `copy` is the same but retries a failing copy instead of switching to encoding; `encode` always encodes live. Each channel can override it in the admin page. **Deploy with `encode` first**, and switch to `auto` after the library backfill |
+| `STREAM_ENGINE` | `encode` | How Standard channels go on air. `auto` copies videos already verified against the station format (no encoding, almost no CPU) and live-encodes the rest; `copy` is the same but retries a failing copy instead of switching to encoding; `encode` always encodes live. Each channel can override it in the admin page. `encode` is the default, so a plain first start keeps today's behaviour; switch to `auto` after the library backfill |
 | `STREAM_COPY_BACKOFF_MAX` | `30` | Longest wait (seconds) before a copy run is retried after a failure |
 | `STATION_LOUDNORM` | `true` | Evens out volume between videos |
 | `STATION_LOUDNORM_TARGET` | `-16` | Loudness target in LUFS |

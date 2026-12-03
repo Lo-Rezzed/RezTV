@@ -182,13 +182,15 @@ A channel re-encodes its picture live, which is the main cost. A Separate audio 
 
 A Standard channel can skip the live encode for videos that are already in the station format. Every upload is checked and stamped when it is converted; a video whose stamp matches today's station settings (`STATION_RESOLUTION`, `STATION_FPS`, `STATION_HLS_TIME`) is copied straight into the stream, which uses almost no CPU. Anything unstamped (older uploads, or files from before the station settings changed) is encoded live exactly as before.
 
+The station format also includes the H.264 **profile and level** (High @ 3.1, what the normalizer writes). A file at any other profile or level (for example High @ 3.2) is re-encoded when it is uploaded, never stamped as it is, and a stamped file whose actual profile or level does not match is live-encoded instead of copied (the log says why).
+
 Pick the mode per channel with the **Playout** menu on the channel (or set the station default with `STREAM_ENGINE`):
 
-- **auto** (the code default): copy stamped videos, encode the rest.
+- **auto**: copy stamped videos, encode the rest.
 - **copy**: the same, but if a copy fails it is retried rather than switched to encoding.
-- **encode**: always encode live (the old behaviour).
+- **encode** (the default): always encode live (the old behaviour).
 
-**Deploy this with `STREAM_ENGINE=encode` first**, so every channel keeps live-encoding (including new uploads) until the existing library has been stamped. After the library backfill, switch the station default (or selected Standard channels) to `auto`.
+**`STREAM_ENGINE` defaults to `encode`** (in the code, in `docker-compose.yml` and in `.env.example`), so a plain first start matches this: every channel keeps live-encoding (including new uploads) until the existing library has been stamped. After the library backfill, switch the station default (or selected Standard channels) to `auto`.
 
 A list that is all stamped or all unstamped runs in one ffmpeg without restarts. A mixed list changes over where the kind changes (the stream carries on and viewers keep watching). In `auto`, if a copy run fails, those videos are encoded live until the channel is restarted; the log says so. Copy playout applies to Standard channels only; Separate audio and Mixed channels, and anything with the on-screen overlay, keep encoding live. Standard-channel live encode uses the same H.264 profile, level, pixels and sound as a normalized file, so a copy/encode join differs only in timestamps.
 

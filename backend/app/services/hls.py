@@ -41,10 +41,10 @@ COPY_BACKOFF_MAX = float(os.getenv("STREAM_COPY_BACKOFF_MAX", "30"))
 
 def station_engine() -> str:
     """The station default playout mode (STREAM_ENGINE), read when used so tests can override it."""
-    raw = os.getenv("STREAM_ENGINE", "auto").strip().lower() or "auto"
+    raw = os.getenv("STREAM_ENGINE", "encode").strip().lower() or "encode"
     if raw not in ENGINES:
-        log.warning("STREAM_ENGINE=%r is not one of %s; using auto", raw, "/".join(ENGINES))
-        return "auto"
+        log.warning("STREAM_ENGINE=%r is not one of %s; using encode", raw, "/".join(ENGINES))
+        return "encode"
     return raw
 
 
@@ -193,6 +193,46 @@ def _build_copy_cmd(concat_file: Path, stream_dir: Path, output_m3u8: Path,
     ]
 
 
+_FIT_CACHE: dict = {}
+
+
+def copy_unfit_reason(path: str) -> str | None:
+    """Why a file that is stamped may still not be copied: its actual H.264 profile and
+    level (read from the file, not from the database) are not the station's High @ 3.1.
+    None means it is fine to copy. Cached per file version, so a channel restart does
+    not probe the whole list again."""
+    from app.services import convert as C
+    try:
+        st = os.stat(path)
+    except OSError:
+        return "file is missing"
+    key = (path, st.st_mtime_ns, st.st_size)
+    if key not in _FIT_CACHE:
+        details = C.probe_streams(path)
+        vids = [s for s in details.get("streams") or [] if s.get("codec_type") == "video"
+                and not (s.get("disposition") or {}).get("attached_pic")]
+        if len(_FIT_CACHE) > 5000:
+            _FIT_CACHE.clear()
+        _FIT_CACHE[key] = ("cannot read the video stream" if not vids else
+                           C.profile_level_problem(vids[0].get("profile"), vids[0].get("level")))
+    return _FIT_CACHE[key]
+
+
+def vet_stamped(src: dict) -> dict:
+    """A copy of `src` whose `video_stamped` is False for any stamped file whose real
+    profile/level do not match the station (reason in `video_unfit`), so auto/copy
+    live-encode it instead. Only stamped files are probed."""
+    stamped = list(src.get("video_stamped") or [])
+    unfit = {}
+    for i, f in enumerate(src.get("video") or []):
+        if i < len(stamped) and stamped[i]:
+            why = copy_unfit_reason(f)
+            if why:
+                stamped[i] = False
+                unfit[i] = why
+    return {**src, "video_stamped": stamped, "video_unfit": unfit}
+
+
 def plan_runs(src: dict, engine: str, blocked=()) -> list[dict]:
     """Split a standard channel's list into runs, in order. Each run is a stretch of
     neighbouring files that go on air the same way: {"engine": "copy"|"encode",
@@ -211,7 +251,7 @@ def plan_runs(src: dict, engine: str, blocked=()) -> list[dict]:
     for i, f in enumerate(files):
         reason = None
         if not (i < len(stamped) and stamped[i]):
-            reason = "not stamped with the current station spec"
+            reason = (src.get("video_unfit") or {}).get(i) or "not stamped with the current station spec"
         elif f in blocked:
             reason = "copy failed earlier"
         kind = "encode" if reason else "copy"
@@ -456,6 +496,8 @@ class _Channel:
                 video_concat, audio_concat, stream_dir, out,
                 overlay=self._overlay(src, stream_dir, vmeta, self.songs))
         self.engine = effective_engine(src)
+        if self.engine != "encode":
+            src = vet_stamped(src)      # a stamp is not enough: the file itself must be High@3.1
         runs = plan_runs(src, self.engine, self.copy_blocked)
         self.runs_n = len(runs)
         run = runs[self.run_idx % len(runs)]

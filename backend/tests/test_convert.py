@@ -14,7 +14,10 @@ def make(path, size="320x240", rate=30, vcodec="libx264", pix="yuv420p", audio=T
            "-i", f"testsrc=size={size}:rate={rate}"]
     if audio:
         cmd += ["-f", "lavfi", "-i", f"sine=sample_rate={ar}", "-ac", "2", "-c:a", "aac"]
-    cmd += ["-t", "1", "-c:v", vcodec, "-pix_fmt", pix, str(path)]
+    cmd += ["-t", "1", "-c:v", vcodec]
+    if vcodec == "libx264" and pix == "yuv420p":
+        cmd += ["-profile:v", "high", "-level:v", "3.1"]     # the station's H.264 profile and level
+    cmd += ["-pix_fmt", pix, str(path)]
     subprocess.run(cmd, check=True)
     return str(path)
 

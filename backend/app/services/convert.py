@@ -183,6 +183,24 @@ def probe_streams(path: str) -> dict:
         return {}
 
 
+
+def _level_text(level) -> str:
+    try:
+        n = int(level)
+    except (TypeError, ValueError):
+        return "?"
+    return "?" if n <= 0 else f"{n // 10}.{n % 10}"
+
+
+def profile_level_problem(profile, level) -> str | None:
+    """Why an H.264 stream's actual profile and level (as ffprobe reports them) are not
+    the station's High @ 3.1, or None when they match. A copy of a file that is not
+    High @ 3.1 would change the decoder setup at a join, so it is never stamped."""
+    if str(profile or "") == X264_PROFILE.capitalize() and level == X264_LEVEL_IDC:
+        return None
+    return f"H.264 {profile or '?'}@{_level_text(level)} (station High@{X264_LEVEL})"
+
+
 def station_match(details: dict, src: str) -> tuple[bool, str]:
     """Decide whether an upload already matches the station format.
     Returns (matches, reason); reason explains the first mismatch for the log."""
@@ -211,6 +229,9 @@ def station_check(details: dict, src: str) -> tuple[bool, bool, str]:
         return False, False, f"video codec {v.get('codec_name')}"
     if v.get("pix_fmt") != "yuv420p":
         return False, False, f"pixel format {v.get('pix_fmt')}"
+    pl = profile_level_problem(v.get("profile"), v.get("level"))
+    if pl:
+        return False, False, pl
     if (v.get("width"), v.get("height")) != (WIDTH, HEIGHT):
         return False, False, f"size {v.get('width')}x{v.get('height')} (station {WIDTH}x{HEIGHT})"
     sar = v.get("sample_aspect_ratio")
@@ -277,6 +298,7 @@ def build_audio_fix_command(src: str, dst: str, info: dict, folder: str | None =
 # profile, level, pixels and sound so a copy/encode join differs only in timestamps.
 X264_PROFILE = "high"
 X264_LEVEL = "3.1"
+X264_LEVEL_IDC = int(round(float(X264_LEVEL) * 10))      # ffprobe reports 3.1 as 31
 AUDIO_RATE = 44100
 AUDIO_BITRATE = "128k"
 AUDIO_CHANNELS = 2

@@ -90,13 +90,17 @@ def test_empty_list_has_no_runs():
 
 def test_channel_setting_beats_station_default(monkeypatch):
     monkeypatch.delenv("STREAM_ENGINE", raising=False)
+    assert hls.effective_engine(src(["a"], [True])) == "encode"        # the default is encode
+    monkeypatch.setenv("STREAM_ENGINE", "auto")
     assert hls.effective_engine(src(["a"], [True])) == "auto"
     monkeypatch.setenv("STREAM_ENGINE", "encode")
     assert hls.effective_engine(src(["a"], [True])) == "encode"
     assert hls.effective_engine(src(["a"], [True], engine="copy")) == "copy"
     assert hls.effective_engine(src(["a"], [True], engine="bogus")) == "encode"
     monkeypatch.setenv("STREAM_ENGINE", "nonsense")
-    assert hls.station_engine() == "auto"
+    assert hls.station_engine() == "encode"                           # unknown value: the safe mode
+    monkeypatch.setenv("STREAM_ENGINE", "")
+    assert hls.station_engine() == "encode"
 
 
 def test_copy_command_copies_and_matches_the_encode_output_options(tmp_path):
@@ -299,13 +303,13 @@ def test_engine_setting_api(db, monkeypatch):
     monkeypatch.delenv("STREAM_ENGINE", raising=False)
     c = TestClient(main.app)
     made = c.post("/playlists", headers=AUTH, json={"name": "Ch"}).json()
-    assert made["engine"] is None and made["engine_effective"] == "auto"
+    assert made["engine"] is None and made["engine_effective"] == "encode"
     r = c.put(f"/playlists/{made['id']}", headers=AUTH, json={"engine": "encode"}).json()
     assert r["engine"] == "encode" and r["engine_effective"] == "encode"
     assert c.put(f"/playlists/{made['id']}", headers=AUTH, json={"engine": "turbo"}).status_code == 422
     assert c.post("/playlists", headers=AUTH, json={"name": "Bad", "engine": "turbo"}).status_code == 422
     r = c.put(f"/playlists/{made['id']}", headers=AUTH, json={"engine": ""}).json()
-    assert r["engine"] is None and r["engine_effective"] == "auto"
+    assert r["engine"] is None and r["engine_effective"] == "encode"
 
 
 def test_changing_engine_restarts_a_standard_channel_that_is_on_air(db, monkeypatch):
@@ -319,13 +323,13 @@ def test_changing_engine_restarts_a_standard_channel_that_is_on_air(db, monkeypa
 
 
 # ---- real ffmpeg: HLS output of copy runs and the fallback ------------------
-def _clip(path, secs=8, hue=0, size="320x240"):
+def _clip(path, secs=8, hue=0, size="320x240", level="3.1"):
     """A station-format clip: keyframe every 2 s, AAC 44.1k stereo, faststart."""
     subprocess.run(
         ["ffmpeg", "-hide_banner", "-nostdin", "-v", "error", "-y",
          "-f", "lavfi", "-i", f"testsrc2=size={size}:rate=30:duration={secs},hue=h={hue}",
          "-f", "lavfi", "-i", f"sine=frequency=440:sample_rate=44100:duration={secs}",
-         "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-g", "60",
+         "-c:v", "libx264", "-preset", "veryfast", "-profile:v", "high", "-level:v", level, "-pix_fmt", "yuv420p", "-g", "60",
          "-keyint_min", "60", "-sc_threshold", "0", "-force_key_frames", "expr:gte(t,n_forced*2)",
          "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2", "-shortest",
          "-movflags", "+faststart", str(path)], check=True)
@@ -431,3 +435,63 @@ def test_copy_mode_retries_copy_instead_of_switching_to_encode(tmp_path, monkeyp
     finally:
         ch.stop()
     assert ch.copy_blocked == set() and "this run: encode" not in log.read_text()
+
+
+# ---- a stamp is not enough: the file's real profile/level must be High @ 3.1 -------
+@needs_ffmpeg
+def test_stamped_file_at_the_wrong_level_is_refused_for_copy(tmp_path):
+    good, bad = tmp_path / "good.mp4", tmp_path / "bad.mp4"
+    _clip(good, secs=2)
+    _clip(bad, secs=2, level="3.2")
+    assert hls.copy_unfit_reason(str(good)) is None
+    assert hls.copy_unfit_reason(str(bad)) == "H.264 High@3.2 (station High@3.1)"
+    assert hls.copy_unfit_reason(str(tmp_path / "missing.mp4")) == "file is missing"
+    vetted = hls.vet_stamped(src([str(good), str(bad)], [True, True]))
+    assert vetted["video_stamped"] == [True, False] and vetted["video_unfit"] == {1: "H.264 High@3.2 (station High@3.1)"}
+    runs = hls.plan_runs(vetted, "auto")
+    assert kinds(runs) == [("copy", [str(good)]), ("encode", [str(bad)])]
+    assert runs[1]["fallbacks"] == [(str(bad), "H.264 High@3.2 (station High@3.1)")]
+    # Unstamped files are not probed at all, and the original src is not modified.
+    original = src([str(good), str(bad)], [True, False])
+    assert hls.vet_stamped(original)["video_unfit"] == {} and original["video_stamped"] == [True, False]
+
+
+@needs_ffmpeg
+def test_channel_live_encodes_a_stamped_file_whose_level_is_wrong(tmp_path, monkeypatch):
+    a, b = tmp_path / "a.mp4", tmp_path / "b.mp4"
+    _clip(a, secs=4, hue=0)
+    _clip(b, secs=4, hue=90, level="3.2")
+    ch, m3u8, log = _channel(tmp_path, monkeypatch, 9103,
+                             src([str(a), str(b)], [True, True], engine="auto"))
+    ch.start()
+    try:
+        assert _wait(lambda: "Live encode for b.mp4" in (log.read_text() if log.exists() else ""), 30)
+        assert _wait(lambda: m3u8.exists() and len(_durations(m3u8)) >= 2, 40)
+    finally:
+        ch.stop()
+    text = log.read_text()
+    assert ch.runs_n == 2 and "Live encode for b.mp4: H.264 High@3.2 (station High@3.1)" in text
+    assert "Live encode for a.mp4" not in text and "this run: copy (1 files)" in text
+
+
+@needs_ffmpeg
+def test_copy_mode_also_refuses_it_and_encode_mode_never_probes(tmp_path, monkeypatch):
+    bad = tmp_path / "bad.mp4"
+    _clip(bad, secs=2, level="3.2")
+    ch, _, _ = _channel(tmp_path, monkeypatch, 9104, src([str(bad)], [True], engine="copy"))
+    cmd = ch._prepare(src([str(bad)], [True], engine="copy"))
+    assert ch.run_engine == "encode"
+    monkeypatch.setattr(hls, "copy_unfit_reason", lambda p: (_ for _ in ()).throw(AssertionError("probed")))
+    ch2, _, _ = _channel(tmp_path, monkeypatch, 9105, src([str(bad)], [True], engine="encode"))
+    ch2._prepare(src([str(bad)], [True], engine="encode"))
+    assert ch2.run_engine == "encode"
+
+
+def test_a_plain_first_start_is_encode_in_code_compose_and_env_example():
+    import os
+    root = Path(__file__).resolve().parents[2]
+    for name, needle in (("docker-compose.yml", "STREAM_ENGINE: ${STREAM_ENGINE:-encode}"),
+                         (".env.example", "# STREAM_ENGINE=encode")):
+        f = root / name
+        if f.exists():
+            assert needle in f.read_text(), name
