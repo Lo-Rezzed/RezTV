@@ -140,6 +140,42 @@ def test_upload_reports_conform_decision(client, tmp_path, rate, converted):
     assert d["conform"]["action"] == ("reencode" if converted else "remux")
 
 
+@pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg not installed")
+@pytest.mark.parametrize("exc", [
+    subprocess.TimeoutExpired(cmd="ffprobe", timeout=15),
+    RuntimeError("preview crashed"),
+])
+def test_upload_still_queues_when_preview_fails(client, tmp_path, monkeypatch, exc):
+    """A preview timeout or crash must not 500, delete the file, or skip the queue."""
+    queued = []
+    monkeypatch.setattr(main.converter, "enqueue", lambda mid: queued.append(mid))
+
+    def boom(_path):
+        raise exc
+    monkeypatch.setattr(main, "ingest_preview", boom)
+
+    from app.services import convert
+    src = tmp_path / "clip.mp4"
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi",
+                    "-i", f"testsrc=size={convert.WIDTH}x{convert.HEIGHT}:rate=30",
+                    "-f", "lavfi", "-i", "sine=sample_rate=44100", "-ac", "2", "-c:a", "aac",
+                    "-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(src)], check=True)
+    with open(src, "rb") as f:
+        r = client.post("/upload", headers=AUTH, data={"folder": "Filler"},
+                        files={"file": ("clip.mp4", f, "video/mp4")})
+    assert r.status_code == 200, r.text
+    d = r.json()
+    assert d["id"] and d["status"] == "pending" and d["conform"] is None
+    assert queued == [d["id"]]
+    db = main.SessionLocal()
+    m = db.get(Media, d["id"])
+    assert m is not None and os.path.exists(m.original_path)
+    assert not os.path.exists(m.filepath)   # conversion was only enqueued, not run
+    db.delete(m)
+    db.commit()
+    db.close()
+
+
 # ---------- backup download ----------
 
 def _backup_file(name="reztv-backup-20261025-120000.tar.gz", data=b"x" * 3_000_000):

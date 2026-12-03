@@ -10,6 +10,7 @@ import math
 import os
 import queue
 import re
+from fnmatch import fnmatch
 from fractions import Fraction
 import subprocess
 import threading
@@ -49,11 +50,33 @@ KEEP_ORIGINALS = _bool("KEEP_ORIGINALS", False)
 CONVERT_PRESET = os.getenv("CONVERT_PRESET", "veryfast")
 CONVERT_CRF = os.getenv("CONVERT_CRF", "20")
 CONVERT_TIMEOUT = int(os.getenv("CONVERT_TIMEOUT_SECONDS", "21600"))  # 6 hours
+# Caps bitrate spikes so viewers on slow links are not starved. 0 turns the cap off.
+CONVERT_MAXRATE_KBPS = int(os.getenv("CONVERT_MAXRATE_KBPS", "4500"))
+# Volume leveling is per folder: folders matching one of these patterns (comma
+# separated, case-insensitive, "*" wildcard) are not leveled, e.g. ambient Filler.
+LOUDNORM_OFF_FOLDERS = [p.strip().lower() for p in
+                        os.getenv("LOUDNORM_OFF_FOLDERS", "*filler").split(",") if p.strip()]
 # Uploads that already match the station format (MP4, H.264 yuv420p, AAC, station
 # size and a constant frame rate of exactly STATION_FPS) are only remuxed (stream
 # copy + faststart), not re-encoded. Anything else (29.97 fps, variable frame rate,
 # other sizes...) is re-encoded to the station spec.
 SKIP_MATCHING = _bool("CONVERT_SKIP_MATCHING", True)
+
+
+def keyframe_interval() -> int:
+    """Seconds between keyframes in station files. 2 s, so every segment of an even
+    STATION_HLS_TIME (4 s by default) starts on a keyframe. An odd STATION_HLS_TIME
+    gets 1 s keyframes, which divide any whole number of seconds."""
+    from app.services.hls import hls_time
+    return 2 if hls_time() % 2 == 0 else 1
+
+
+def loudnorm_for(folder: str | None) -> bool:
+    """Whether uploads into this folder get their volume evened out."""
+    if not LOUDNORM:
+        return False
+    name = (folder or "").lower()
+    return not any(fnmatch(name, pat) for pat in LOUDNORM_OFF_FOLDERS)
 
 
 def probe(path: str, kind: str = "video") -> dict:
@@ -228,20 +251,34 @@ def build_remux_command(src: str, dst: str) -> list[str]:
             "-movflags", "+faststart", dst]
 
 
-def build_audio_fix_command(src: str, dst: str, info: dict) -> list[str]:
+def build_audio_fix_command(src: str, dst: str, info: dict, folder: str | None = None,
+                            length: float | None = None) -> list[str]:
     """Picture already matches: copy it, and only (re)make the sound track
-    (resample/normalize, or add silence when there is none). Takes seconds."""
+    (resample/normalize, or add silence when there is none). Takes seconds.
+    With `length`, the sound is padded or cut to exactly the picture's length."""
     cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-y", "-i", src]
     if not info["has_audio"]:
         cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
     cmd += ["-map", "0:v:0", "-map", "0:a:0" if info["has_audio"] else "1:a:0", "-c:v", "copy"]
-    if info["has_audio"] and LOUDNORM:
-        cmd += ["-af", f"loudnorm=I={LOUDNORM_TARGET}:TP=-1.5:LRA=11,aresample=44100"]
-    cmd += ["-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2", "-sn", "-dn",
-            "-movflags", "+faststart"]
-    if not info["has_audio"]:
+    cmd += _audio_args(info["has_audio"], folder, length)
+    cmd += ["-sn", "-dn", "-movflags", "+faststart"]
+    if not info["has_audio"] and length is None:
         cmd += ["-shortest"]
     return cmd + [dst]
+
+
+def _audio_args(has_audio: bool, folder: str | None, length: float | None) -> list[str]:
+    """Output sound settings shared by the full and audio-only conversions."""
+    filters = []
+    if has_audio and loudnorm_for(folder):
+        filters.append(f"loudnorm=I={LOUDNORM_TARGET}:TP=-1.5:LRA=11")
+    filters.append("aresample=44100:async=1:first_pts=0" if length is not None else "aresample=44100")
+    if length is not None:
+        filters.append("apad")   # a short sound track is padded; -t below cuts to the picture
+    args = ["-af", ",".join(filters), "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2"]
+    if length is not None:
+        args += ["-t", f"{length:.6f}"]
+    return args
 
 
 def build_audio_command(src: str, dst: str) -> list[str]:
@@ -259,7 +296,12 @@ def build_audio_command(src: str, dst: str) -> list[str]:
     return cmd
 
 
-def build_command(src: str, dst: str, info: dict, is_gif: bool) -> list[str]:
+def build_command(src: str, dst: str, info: dict, is_gif: bool, folder: str | None = None,
+                  length: float | None = None) -> list[str]:
+    """Full conversion to the station spec. Keyframes land exactly every
+    keyframe_interval() seconds (forced, closed GOP, no scene-cut keyframes) so HLS
+    segments start on a keyframe. `length` (seconds, a whole number of frames) pins
+    the output to the source's length, with the sound padded or cut to match."""
     cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-y"]
     loops = 0
     if is_gif:
@@ -274,18 +316,23 @@ def build_command(src: str, dst: str, info: dict, is_gif: bool) -> list[str]:
     vf = (f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease:flags=lanczos,"
           f"pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,"
           f"fps={FPS},format=yuv420p")
+    kf = keyframe_interval()
+    gop = FPS * kf
     cmd += ["-map", "0:v:0", "-map", "0:a:0" if has_audio else "1:a:0", "-vf", vf]
-    if has_audio and LOUDNORM:
-        cmd += ["-af", f"loudnorm=I={LOUDNORM_TARGET}:TP=-1.5:LRA=11,aresample=44100"]
+    if length is not None and not is_gif:
+        cmd += ["-frames:v", str(round(length * FPS))]
     cmd += ["-c:v", "libx264", "-preset", CONVERT_PRESET, "-crf", str(CONVERT_CRF),
-            "-profile:v", "high", "-pix_fmt", "yuv420p",
-            "-g", str(FPS * 2), "-keyint_min", str(FPS * 2), "-sc_threshold", "0",
-            "-fps_mode", "cfr",
-            "-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2",
-            "-movflags", "+faststart"]
+            "-profile:v", "high", "-pix_fmt", "yuv420p"]
+    if CONVERT_MAXRATE_KBPS > 0:
+        cmd += ["-maxrate", f"{CONVERT_MAXRATE_KBPS}k", "-bufsize", f"{CONVERT_MAXRATE_KBPS * 2}k"]
+    cmd += ["-g", str(gop), "-keyint_min", str(gop), "-sc_threshold", "0",
+            "-force_key_frames", f"expr:gte(t,n_forced*{kf})", "-flags", "+cgop",
+            "-fps_mode", "cfr"]
+    cmd += _audio_args(has_audio, folder, None if is_gif else length)
+    cmd += ["-map_metadata", "-1", "-movflags", "+faststart"]
     if is_gif and loops == -1:
         cmd += ["-t", str(GIF_MIN_SECONDS)]
-    if not has_audio:
+    if not has_audio and (length is None or is_gif):
         cmd += ["-shortest"]
     cmd += [dst]
     return cmd
@@ -307,7 +354,9 @@ class Converter:
                 return
             self._started = True
         threading.Thread(target=self._run, daemon=True, name="converter").start()
-        # Re-queue anything interrupted by a restart.
+        # Re-queue only uploads interrupted by a restart (still pending or
+        # mid-convert). Ready library files are left alone; a later, separately
+        # approved step will batch-normalize existing media.
         db = self.session_factory()
         try:
             for m in db.query(self.Media).filter(
@@ -339,7 +388,19 @@ class Converter:
                 setattr(m, k, v)
             db.commit()
             return {"src": m.original_path, "dst": m.filepath,
-                    "kind": getattr(m, "kind", None) or "video"}
+                    "kind": getattr(m, "kind", None) or "video", "folder": m.folder}
+        finally:
+            db.close()
+
+    def _duplicate_of(self, mid: int, picture_hash: str) -> str | None:
+        """Name of another library video with this decoded picture (station-wide)."""
+        db = self.session_factory()
+        try:
+            m = db.query(self.Media).filter(
+                self.Media.id != mid, self.Media.status == "ready",
+                (self.Media.source_hash == picture_hash) | (self.Media.video_hash == picture_hash)
+            ).order_by(self.Media.id).first()
+            return (m.original_filename or m.filename) if m else None
         finally:
             db.close()
 
@@ -353,31 +414,32 @@ class Converter:
             return
         kind = paths["kind"]
         tmp = dst + (".part.mka" if kind == "audio" else ".part.mp4")
+        result = None
         try:
-            info = probe(src, kind)
             if kind == "audio":
+                out = probe(src, kind)
                 cmd = build_audio_command(src, tmp)
-            else:
-                is_gif = src.lower().endswith(".gif")
-                plan = conform_plan(probe_streams(src) if SKIP_MATCHING else {}, src)
-                if plan["action"] == "remux":
-                    log.info("Media %s already matches station format; remuxing only", mid)
-                    cmd = build_remux_command(src, tmp)
-                elif plan["action"] == "audio_fix":
-                    log.info("Media %s picture matches station format; copying video, "
-                             "converting audio only: %s", mid, plan["reason"])
-                    cmd = build_audio_fix_command(src, tmp, info)
-                else:
-                    log.info("Media %s needs re-encode: %s", mid, plan["reason"])
-                    cmd = build_command(src, tmp, info, is_gif)
-            log.info("Converting media %s: %s", mid, " ".join(cmd))
-            r = subprocess.run(cmd, capture_output=True, text=True, errors="replace",
-                               timeout=CONVERT_TIMEOUT)
-            if r.returncode != 0:
-                raise ValueError((r.stderr or "ffmpeg failed").strip()[-500:])
-            out = probe(tmp, kind)
-            if kind == "audio":
+                log.info("Converting media %s: %s", mid, " ".join(cmd))
+                r = subprocess.run(cmd, capture_output=True, text=True, errors="replace",
+                                   timeout=CONVERT_TIMEOUT)
+                if r.returncode != 0:
+                    raise ValueError((r.stderr or "ffmpeg failed").strip()[-500:])
+                out = probe(tmp, kind)
                 out["duration"] = measure_duration(tmp, "audio") or out["duration"]
+            else:
+                probe(src, kind)    # unreadable -> ValueError, shown as the failure reason
+                from app.services import ingest
+                result = ingest.process(
+                    src, tmp, paths["folder"], is_gif=src.lower().endswith(".gif"),
+                    find_duplicate=lambda h: self._duplicate_of(mid, h))
+                if result["outcome"] == "rejected":
+                    self._set(mid, status="failed", error=result["reason"][:500],
+                              outcome="rejected", changes=None,
+                              source_hash=result["source_hash"], video_hash=None,
+                              spec_stamp=None)
+                    log.warning("Media %s rejected: %s", mid, result["reason"])
+                    return
+                out = probe(tmp, kind)
             os.replace(tmp, dst)
         except (ValueError, OSError, subprocess.TimeoutExpired) as e:
             if os.path.exists(tmp):
@@ -391,9 +453,15 @@ class Converter:
                 os.remove(src)
             except OSError as e:
                 log.warning("Could not remove original %s: %s", src, e)
+        fields = {}
+        if result is not None:
+            fields = {"outcome": result["outcome"],
+                      "changes": json.dumps(result["changes"]) if result["changes"] else None,
+                      "source_hash": result["source_hash"], "video_hash": result["video_hash"],
+                      "spec_stamp": result["stamp"]}
         if self._set(mid, status="ready", error=None, duration=out["duration"],
                      duration_source="measured" if out["duration"] else None,
-                     original_path=src if keep else None) is None:
+                     original_path=src if keep else None, **fields) is None:
             # Deleted while converting: clean up the result too.
             for p in (dst, src):
                 if p and os.path.exists(p):
