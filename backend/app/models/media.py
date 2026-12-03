@@ -28,3 +28,15 @@ class Media(Base):
     # Optional tag: "vocals" (has lyrics), "instrumental", or NULL (not tagged).
     vocals = Column(String, nullable=True)
 
+    # Ingest normalizer result for videos: "passed" (already on spec), "normalized"
+    # (changed; `changes` is a JSON list of plain-words changes) or "rejected"
+    # (status "failed", reason in `error`). NULL for audio and for older uploads.
+    outcome = Column(String, nullable=True)
+    changes = Column(String, nullable=True)
+    # SHA-256 of the decoded picture of the upload and of the stored file, for
+    # finding duplicates even when the file was re-wrapped.
+    source_hash = Column(String, nullable=True)
+    video_hash = Column(String, nullable=True)
+    # Station spec the stored file was verified against (see ingest.spec_stamp);
+    # NULL = not verified (older uploads). Copy playout trusts only verified files.
+    spec_stamp = Column(String, nullable=True)

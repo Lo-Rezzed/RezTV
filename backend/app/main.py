@@ -2,6 +2,7 @@ from fastapi import FastAPI, UploadFile, File, Form, Depends, HTTPException
 from sqlalchemy.orm import Session
 from sqlalchemy import inspect, text, func
 from pydantic import BaseModel, Field, field_validator
+import json
 import subprocess
 import time
 import threading
@@ -136,8 +137,19 @@ def _ensure_audio_rotation_columns():
 
 _ensure_audio_rotation_columns()
 
+def _ensure_ingest_columns():
+    # Ingest normalizer: outcome, change list, picture hashes and the verified stamp.
+    cols = [c["name"] for c in inspect(engine).get_columns("media")]
+    with engine.begin() as conn:
+        for name in ("outcome", "changes", "source_hash", "video_hash", "spec_stamp"):
+            if name not in cols:
+                conn.execute(text(f"ALTER TABLE media ADD COLUMN {name} VARCHAR"))
+
+_ensure_ingest_columns()
+
 from app.services.convert import (Converter, probe as probe_media, probe_streams,
                                   conform_plan, measure_duration)
+from app.services.ingest import spec_stamp as ingest_spec_stamp, preview as ingest_preview
 converter = Converter(SessionLocal, Media)
 
 from datetime import datetime, timedelta, timezone  # noqa: E402
@@ -573,7 +585,9 @@ def media_public(m: Media) -> dict:
             "kind": m.kind or "video", "duration": m.duration, "status": m.status, "error": m.error,
             "has_original": bool(m.original_path), "created_at": m.created_at,
             "enabled": m.enabled is not False, "duration_measured": m.duration_source == "measured",
-            "vocals": m.vocals}
+            "vocals": m.vocals, "outcome": m.outcome,
+            "changes": json.loads(m.changes) if m.changes else [],
+            "verified": bool(m.spec_stamp) and m.spec_stamp == ingest_spec_stamp()}
 
 def playlist_public(p: Playlist) -> dict:
     return {"id": p.id, "name": p.name, "description": p.description,
@@ -790,7 +804,7 @@ async def upload_video(
     if kind == "video":
         # Same decision the converter makes; reported so the admin page can warn
         # about files that did not match the station spec and will be re-encoded.
-        conform = conform_plan(probe_streams(file_location), file_location)
+        conform = ingest_preview(file_location)
 
     media = Media(
         filename=unique_name,
@@ -830,6 +844,7 @@ async def reconvert_media(media_id: int, db: Session = Depends(get_db),
     if not media.original_path or not os.path.exists(media.original_path):
         raise HTTPException(status_code=400, detail="Original upload is not available to convert again")
     media.status, media.error = "pending", None
+    media.outcome = media.changes = media.spec_stamp = None
     db.commit()
     converter.enqueue(media.id)
     return media_public(media)

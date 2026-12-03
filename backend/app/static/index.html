@@ -632,7 +632,12 @@
       const colors = { ready: "#2a7", pending: "#888", converting: "#c80", failed: "#c00" };
       const fmt = s => s ? `${Math.floor(s / 60)}:${String(Math.round(s % 60)).padStart(2, "0")}` : "";
       const ready = m.status === "ready";
-      const badge = `<span title="${esc(m.error || "")}" style="color:${colors[m.status] || "#888"}; font-weight:bold; font-size:0.85rem;">${m.status}</span>`;
+      const badge = `<span title="${esc(m.error || "")}" style="color:${colors[m.status] || "#888"}; font-weight:bold; font-size:0.85rem;">${m.outcome === "rejected" ? "rejected" : m.status}</span>`;
+      // Ingest result: passed (already on spec) or normalized (hover for what changed).
+      const ingestTag = m.outcome === "passed"
+        ? ` <span title="Already matched the station format" style="color:#2a7; font-size:0.85rem;">passed</span>`
+        : m.outcome === "normalized"
+          ? ` <span title="${esc((m.changes || []).join("; "))}" style="color:#c80; font-size:0.85rem;">normalized</span>` : "";
       const isAudio = m.kind === "audio";
       // Videos can go on any channel; audio tracks only into a separate-audio channel's music list.
       const targets = isAudio ? playlists.filter(p => HAS_AUDIO_LIST(p.mode)) : playlists;
@@ -645,7 +650,7 @@
         (showFolder ? ` <span style="color:#888; font-size:0.85rem;">in ${esc(m.folder)}</span>` : "");
       return `
         <li class="${off ? "track-off" : ""}">
-          <span>ID ${m.id}: ${esc(m.original_filename || m.filename)} ${kindTag} ${badge} <span style="color:#888; font-size:0.85rem;">${ready ? fmt(m.duration) : ""}</span>${m.status === "failed" && m.error ? `<br><small style="color:#c00;">${esc(m.error)}</small>` : ""}</span>
+          <span>ID ${m.id}: ${esc(m.original_filename || m.filename)} ${kindTag} ${badge}${ingestTag} <span style="color:#888; font-size:0.85rem;">${ready ? fmt(m.duration) : ""}</span>${ready && m.outcome === "normalized" && m.changes && m.changes.length ? `<br><small style="color:#888;">Changed: ${esc(m.changes.join("; "))}</small>` : ""}${m.status === "failed" && m.error ? `<br><small style="color:#c00;">${esc(m.error)}</small>` : ""}</span>
           <div>
             <button onclick="moveMedia(${m.id}, '${esc(m.folder)}')">Move</button>
             ${isAudio ? `<select title="Lyrics tag" onchange="setVocals(${m.id}, this.value)">
