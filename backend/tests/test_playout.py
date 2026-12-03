@@ -101,7 +101,7 @@ def test_channel_setting_beats_station_default(monkeypatch):
 
 def test_copy_command_copies_and_matches_the_encode_output_options(tmp_path):
     cp = hls._build_copy_cmd(tmp_path / "l.txt", tmp_path, tmp_path / "i.m3u8")
-    en = hls._build_cmd(tmp_path / "l.txt", tmp_path, tmp_path / "i.m3u8")
+    en = hls._build_standard_encode_cmd(tmp_path / "l.txt", tmp_path, tmp_path / "i.m3u8")
     assert cp[cp.index("-c") + 1] == "copy"
     assert "libx264" not in cp and "-af" not in cp and "-vf" not in cp
     assert cp[cp.index("-stream_loop") + 1] == "-1"
@@ -111,6 +111,67 @@ def test_copy_command_copies_and_matches_the_encode_output_options(tmp_path):
     tail = hls._hls_out(tmp_path, tmp_path / "i.m3u8")
     assert cp[-len(tail):] == tail and en[-len(tail):] == tail
     assert cp[cp.index("-hls_time") + 1] == str(hls.hls_time()) == "4"
+
+
+# ---- Mixed, separate-audio and overlay are byte-for-byte what they were before PR 4 ----
+PRE_PR4_VIDEO_OUT = [
+    "-vf", "fps=30,format=yuv420p",
+    "-c:v", "libx264", "-preset", "veryfast", "-tune", "zerolatency",
+    "-profile:v", "main", "-crf", "22", "-g", "60", "-keyint_min", "60",
+    "-sc_threshold", "0", "-force_key_frames", "expr:gte(t,n_forced*2)",
+    "-vsync", "cfr",
+]
+PRE_PR4_AUDIO_OUT = ["-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2"]
+
+
+def _pre_pr4_hls_out(d):
+    return ["-f", "hls", "-hls_time", "4", "-hls_list_size", "10",
+            "-hls_flags", "delete_segments+append_list+omit_endlist+independent_segments+discont_start",
+            "-hls_segment_filename", str(d / "segment_%03d.ts"), str(d / "i.m3u8")]
+
+
+def test_mixed_program_slot_command_is_unchanged_since_before_pr4(tmp_path):
+    expected = (["ffmpeg", "-hide_banner", "-loglevel", "warning", "-re", "-f", "concat", "-safe", "0",
+                 "-stream_loop", "0", "-i", str(tmp_path / "l.txt")]
+                + PRE_PR4_VIDEO_OUT + ["-af", "aresample=44100"] + PRE_PR4_AUDIO_OUT
+                + _pre_pr4_hls_out(tmp_path))
+    got = hls._build_cmd(tmp_path / "l.txt", tmp_path, tmp_path / "i.m3u8", loop=False)
+    assert got == expected
+    assert "high" not in got and "-level:v" not in got
+    assert hls._build_cmd(tmp_path / "l.txt", tmp_path, tmp_path / "i.m3u8")[
+        got.index("-stream_loop") + 1] == "-1"
+    # The Standard live encode is a different builder with the normalizer's arguments.
+    std = hls._build_standard_encode_cmd(tmp_path / "l.txt", tmp_path, tmp_path / "i.m3u8", loop=False)
+    assert std != got and _opt(std, "-profile:v") == "high" and _opt(got, "-profile:v") == "main"
+    assert "-tune" not in std and _opt(got, "-tune") == "zerolatency"
+
+
+def test_mixed_channel_program_slot_uses_the_unchanged_builder(tmp_path, monkeypatch):
+    ch, _, _ = _channel(tmp_path, monkeypatch, 9190, {"mode": "mixed", "video": ["/m/a.mp4"]})
+    ch.phase, ch.program_idx = "program", 0
+    cmd = ch._prepare({"mode": "mixed", "video": ["/m/a.mp4"]})
+    assert cmd[cmd.index("-profile:v") + 1] == "main" and "-tune" in cmd and "-level:v" not in cmd
+    assert cmd[cmd.index("-stream_loop") + 1] == "0"          # a program slot plays once
+
+
+def test_separate_audio_command_is_unchanged_since_before_pr4(tmp_path, monkeypatch):
+    v, a = tmp_path / "v.txt", tmp_path / "a.txt"
+    monkeypatch.setattr(hls, "STREAM_AUDIO_LOUDNORM", False)
+    expected = (["ffmpeg", "-hide_banner", "-loglevel", "warning",
+                 "-re", "-f", "concat", "-safe", "0", "-stream_loop", "-1", "-i", str(v),
+                 "-re", "-f", "concat", "-safe", "0", "-i", str(a),
+                 "-map", "0:v:0", "-map", "1:a:0"]
+                + PRE_PR4_VIDEO_OUT + ["-af", "aresample=44100"] + PRE_PR4_AUDIO_OUT
+                + ["-shortest", "-shortest_buf_duration", "1"] + _pre_pr4_hls_out(tmp_path))
+    assert hls._build_separate_audio_cmd(v, a, tmp_path, tmp_path / "i.m3u8") == expected
+    # With loudness leveling, a duration cap and an overlay: only the documented pieces change.
+    monkeypatch.setattr(hls, "STREAM_AUDIO_LOUDNORM", True)
+    ov = (tmp_path / "id.txt", tmp_path / "song.txt")
+    cmd = hls._build_separate_audio_cmd(v, a, tmp_path, tmp_path / "i.m3u8", duration=60, overlay=ov)
+    assert _opt(cmd, "-af").endswith(",aresample=44100") and "loudnorm=" in _opt(cmd, "-af")
+    assert _opt(cmd, "-profile:v") == "main" and _opt(cmd, "-tune") == "zerolatency"
+    assert "-level:v" not in cmd and _opt(cmd, "-t") == "60"
+    assert _opt(cmd, "-vf") == f"fps=30,format=yuv420p,{hls.drawtext_filters(*ov)}"
 
 
 # ---- live encode matches the normalizer ------------------------------------
@@ -168,7 +229,7 @@ def test_copy_and_live_encode_segments_agree_on_the_spec(tmp_path):
         return d / "segment_000.ts"
 
     copied = hls_out("copy", hls._build_copy_cmd, [norm])
-    encoded = hls_out("enc", hls._build_cmd, [src])
+    encoded = hls_out("enc", hls._build_standard_encode_cmd, [src])
 
     def facts(path):
         raw = subprocess.check_output(
