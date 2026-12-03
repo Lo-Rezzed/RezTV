@@ -804,7 +804,14 @@ async def upload_video(
     if kind == "video":
         # Same decision the converter makes; reported so the admin page can warn
         # about files that did not match the station spec and will be re-encoded.
-        conform = ingest_preview(file_location)
+        # The preview is best-effort and time-budgeted: a timeout or crash must
+        # not 500 the request, delete the upload, or skip the convert queue.
+        try:
+            conform = ingest_preview(file_location)
+        except Exception:
+            log.warning("Upload preview failed for %s; file still queued",
+                        file.filename, exc_info=True)
+            conform = None
 
     media = Media(
         filename=unique_name,

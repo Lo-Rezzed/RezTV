@@ -85,6 +85,7 @@ Every upload is converted to one station format so channels play smoothly. The d
 | `LOUDNORM_OFF_FOLDERS` | `*filler` | Folders (comma-separated, `*` wildcard, not case-sensitive) whose volume is not evened out, such as ambient Filler |
 | `DUPLICATE_POLICY` | `allow` | `allow` accepts a video whose picture is already in the library; `reject` refuses it |
 | `CONVERT_MAXRATE_KBPS` | `4500` | Caps video bitrate spikes so viewers on slow links keep up (`0` turns the cap off) |
+| `INGEST_PREVIEW_TIMEOUT` | `15` | Seconds the admin upload page may spend checking a file; if this elapses the file is still saved and queued |
 | `CONVERT_SKIP_MATCHING` | `true` | Uploads already in the station format (including a constant frame rate of exactly `STATION_FPS`) are copied, not re-encoded |
 
 Pick these once, before you upload. Changes only apply to new uploads. See [Preparing videos](preparing-videos.md) for details.

@@ -166,10 +166,14 @@ def test_normalizing_keeps_the_source_length(clips, tmp_path):
     assert abs(out["frames"] / FPS - src["frames"] / float(convert._exact_rate(src["avg_rate"]))) < 0.1
 
 
-def test_corrupt_file_is_rejected_and_leaves_nothing(clips, tmp_path):
+def test_corrupt_but_decodable_file_is_reencoded(clips, tmp_path):
+    """A clip with damaged packets that ffmpeg still exits 0 on is re-encoded, not rejected."""
     res = run(clips["10_corrupt.mp4"], tmp_path)
-    assert res["outcome"] == "rejected" and "failed full decode" in res["reason"]
-    assert res["stamp"] is None and not res["path"].exists()
+    assert res["outcome"] == "normalized", res
+    assert res["plan"] == "full"
+    assert "re-encoded after decode warnings" in res["changes"]
+    assert res["stamp"] == ingest.spec_stamp()
+    assert_on_spec(res["path"])
 
 
 def test_not_a_video_is_rejected(clips, tmp_path):
@@ -300,19 +304,95 @@ def test_converter_stamps_ready_files_and_fails_rejected_ones(clips, tmp_path, m
         conv.convert(mid)
     db.expire_all()
     get = lambda n: db.get(Media, ids[n])  # noqa: E731
-    hd, ok, dup, bad = (get(n) for n in ("04_hd.mp4", "01_onspec.mp4",
-                                         "11_duplicate_of_01.mp4", "10_corrupt.mp4"))
+    hd, ok, dup, damaged = (get(n) for n in ("04_hd.mp4", "01_onspec.mp4",
+                                             "11_duplicate_of_01.mp4", "10_corrupt.mp4"))
     assert hd.status == "ready" and hd.outcome == "normalized" and hd.spec_stamp == ingest.spec_stamp()
     assert any("to " in c for c in json.loads(hd.changes))
     assert ok.status == "ready" and ok.outcome == "passed" and ok.changes is None
     assert main.media_public(hd)["verified"] is True
     assert main.media_public(hd)["outcome"] == "normalized"
     assert dup.status == "failed" and dup.outcome == "rejected" and "duplicate" in dup.error
-    assert bad.status == "failed" and bad.outcome == "rejected" and "decode" in bad.error
-    for m in (dup, bad):                     # rejected uploads are kept, never stamped
-        assert m.spec_stamp is None and os.path.exists(m.original_path)
-        assert not os.path.exists(m.filepath)
+    assert dup.spec_stamp is None and os.path.exists(dup.original_path) and not os.path.exists(dup.filepath)
+    # Damaged packets that ffmpeg still exits 0 on are re-encoded, not rejected.
+    assert damaged.status == "ready" and damaged.outcome == "normalized"
+    assert "re-encoded after decode warnings" in json.loads(damaged.changes)
     assert_on_spec(hd.filepath)
+    assert_on_spec(damaged.filepath)
     db.query(Media).delete()
     db.commit()
     db.close()
+
+
+# ---- review fixes: warnings, decode failure, keyframe listing ---------------
+def test_decode_warnings_are_reencoded_not_rejected(clips, tmp_path, monkeypatch):
+    """Harmless ffmpeg warnings must not reject; the file is re-encoded and verified."""
+    real = ingest.decode_and_hash
+    calls = {"n": 0}
+
+    def fake(path):
+        calls["n"] += 1
+        d = real(path)
+        if calls["n"] == 1:
+            d = dict(d)
+            d["warnings"] = ["deprecated pixel format used, making unused"]
+            d["errors"] = []
+            d["error_count"] = 0
+            d["decoded"] = d["ok"] = True
+        return d
+
+    monkeypatch.setattr(ingest, "decode_and_hash", fake)
+    res = run(clips["01_onspec.mp4"], tmp_path)
+    assert res["outcome"] == "normalized", res
+    assert res["plan"] == "full"
+    assert "re-encoded after decode warnings" in res["changes"]
+    assert res["stamp"] == ingest.spec_stamp()
+    assert_on_spec(res["path"])
+
+
+def test_total_decode_failure_is_rejected(clips, tmp_path, monkeypatch):
+    monkeypatch.setattr(ingest, "decode_and_hash",
+                        lambda path: {"decoded": False, "ok": False, "warnings": [],
+                                      "errors": ["error while decoding MB 0"],
+                                      "error_count": 1, "hash": None})
+    res = run(clips["01_onspec.mp4"], tmp_path)
+    assert res["outcome"] == "rejected" and "failed full decode" in res["reason"]
+    assert res["stamp"] is None and not res["path"].exists()
+
+
+@pytest.mark.parametrize("mode", ["failed", "empty"])
+def test_failed_or_empty_keyframe_listing_forces_reencode(clips, tmp_path, monkeypatch, mode):
+    """A failed or empty packet listing must never be remuxed or stamped as-is."""
+    real_run = ingest._run
+    seen = {"packets": 0}
+
+    def fake(cmd, timeout):
+        if "packet=pts_time,flags" in " ".join(str(c) for c in cmd):
+            seen["packets"] += 1
+            if seen["packets"] == 1:   # source only; the verified output uses the real listing
+                class R:
+                    returncode = 1 if mode == "failed" else 0
+                    stdout = ""
+                    stderr = "ffprobe failed" if mode == "failed" else ""
+                return R()
+        return real_run(cmd, timeout)
+
+    monkeypatch.setattr(ingest, "_run", fake)
+    info = ingest.inspect_video(str(clips["01_onspec.mp4"]))
+    assert info["packets_ok"] is False and info["frames"] == 0
+    assert ingest.plan_from(ingest.check(info), True) == "full"
+    assert any(f["label"] == "could not confirm keyframes" for f in ingest.check(info))
+
+    seen["packets"] = 0
+    res = run(clips["01_onspec.mp4"], tmp_path)
+    assert res["outcome"] == "normalized" and res["plan"] == "full", res
+    assert "could not confirm keyframes" in res["changes"]
+    assert res["stamp"] == ingest.spec_stamp()
+    assert_on_spec(res["path"])
+
+
+def test_preview_raises_on_packet_timeout(clips, monkeypatch):
+    def boom(cmd, timeout):
+        raise subprocess.TimeoutExpired(cmd, timeout)
+    monkeypatch.setattr(ingest, "_run", boom)
+    with pytest.raises(subprocess.TimeoutExpired):
+        ingest.preview(str(clips["01_onspec.mp4"]))

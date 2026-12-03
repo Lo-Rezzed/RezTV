@@ -12,11 +12,16 @@ Pipeline for each uploaded video (run by the converter, one file at a time):
 5. verify   probe the result with the same checks. Anything still off is rejected and
             the upload is kept; nothing is stamped as verified unless it passes.
 
+A file that decodes with warnings is not rejected: it is re-encoded, then checked.
+It is rejected only if it cannot be decoded at all, or if the re-encoded result
+fails the check. If the keyframe listing fails or returns no frames, the file is
+re-encoded (never remuxed or stamped).
+
 Outcomes: "passed" (already on spec, only copied), "normalized" (changed, with a list
-of human-readable changes) or "rejected" (unreadable, failed decode, or the result
-would not verify; also a duplicate when DUPLICATE_POLICY=reject). Length is never a
-reason to reject or change a clip. Duplicates are allowed by default until the
-Keep anyway control lands.
+of human-readable changes) or "rejected" (unreadable, cannot be decoded, or the
+result would not verify; also a duplicate when DUPLICATE_POLICY=reject). Length is
+never a reason to reject or change a clip. Duplicates are allowed by default until
+the Keep anyway control lands.
 
 The spec comes from the same settings as the converter (STATION_RESOLUTION,
 STATION_FPS, STATION_HLS_TIME and the CONVERT_* variables); see convert.py.
@@ -42,6 +47,10 @@ NICE = int(os.getenv("CONVERT_NICE", "19"))
 # never hard-rejected for being a copy. Set reject to refuse them now.
 DUPLICATE_POLICY = os.getenv("DUPLICATE_POLICY", "allow").strip().lower()
 AUDIO_LENGTH_TOLERANCE = 0.1   # seconds the sound may differ from the picture
+# Upload-page preview budget. A long program must not stall the admin request;
+# if this elapses, the upload is still saved and queued with an empty conform note.
+PREVIEW_TIMEOUT = int(os.getenv("INGEST_PREVIEW_TIMEOUT", "15"))
+PACKET_TIMEOUT = 600
 
 
 def spec_stamp() -> str:
@@ -91,8 +100,15 @@ def faststart_ok(path: str) -> bool:
     return "moov" in order and "mdat" in order and order.index("moov") < order.index("mdat")
 
 
-def inspect_video(path: str) -> dict:
-    """Facts the checks need. {"error": reason} if the file is not a readable video."""
+def inspect_video(path: str, packet_timeout: int = PACKET_TIMEOUT,
+                  raise_on_packet_timeout: bool = False) -> dict:
+    """Facts the checks need. {"error": reason} if the file is not a readable video.
+
+    `packets_ok` is False when the video-packet listing fails, times out, or
+    returns no frames; the caller must then re-encode, never remux and stamp.
+    When `raise_on_packet_timeout` is set (the upload preview), a timeout is
+    raised so the request can give up quickly without failing the upload.
+    """
     details = C.probe_streams(path)
     if not details:
         return {"error": "not a readable video file"}
@@ -120,23 +136,31 @@ def inspect_video(path: str) -> dict:
                          "sample_rate": int(a.get("sample_rate") or 0),
                          "channels": int(a.get("channels") or 0),
                          "duration": float(a.get("duration") or 0) or None}
-    r = _run([C.FFPROBE_BIN, "-v", "error", "-select_streams", "v:0", "-show_entries",
-              "packet=pts_time,flags", "-of", "csv=p=0", path], 600)
+    pkt_cmd = [C.FFPROBE_BIN, "-v", "error", "-select_streams", "v:0", "-show_entries",
+               "packet=pts_time,flags", "-of", "csv=p=0", path]
+    try:
+        r = _run(pkt_cmd, packet_timeout)
+    except subprocess.TimeoutExpired:
+        if raise_on_packet_timeout:
+            raise
+        r = None
     pts, keys = [], []
-    for line in r.stdout.splitlines():
-        parts = line.strip().split(",")
-        try:
-            t = float(parts[0])
-        except (ValueError, IndexError):
-            continue
-        pts.append(t)
-        if len(parts) > 1 and "K" in parts[1]:
-            keys.append(t)
-    pts.sort()
-    keys.sort()
+    if r is not None and r.returncode == 0:
+        for line in r.stdout.splitlines():
+            parts = line.strip().split(",")
+            try:
+                t = float(parts[0])
+            except (ValueError, IndexError):
+                continue
+            pts.append(t)
+            if len(parts) > 1 and "K" in parts[1]:
+                keys.append(t)
+        pts.sort()
+        keys.sort()
     info["frames"] = len(pts)
     info["keyframes"] = keys
     info["first_pts"] = pts[0] if pts else None
+    info["packets_ok"] = r is not None and r.returncode == 0 and bool(pts)
     deltas = sorted(b - a for a, b in zip(pts, pts[1:]))
     med = deltas[len(deltas) // 2] if deltas else 0
     info["vfr_frames"] = sum(1 for x in deltas if abs(x - med) > 0.006) if deltas else 0
@@ -144,8 +168,14 @@ def inspect_video(path: str) -> dict:
 
 
 def decode_and_hash(path: str) -> dict:
-    """Decode every video and audio stream (any error means the file is damaged) and
-    hash the decoded picture, so a re-wrapped copy still has the same hash."""
+    """Decode every video and audio stream and hash the decoded picture, so a
+    re-wrapped copy still has the same hash.
+
+    `decoded` is True when ffmpeg exits 0 (the file can be read). Harmless
+    warnings on stderr do not count as failure; the caller should re-encode
+    those rather than reject. Only a non-zero exit means the source cannot be
+    decoded at all.
+    """
     r = _run([C.FFMPEG_BIN, "-hide_banner", "-nostdin", "-v", "error", "-threads", str(THREADS),
               "-i", path, "-map", "0:v:0", "-map", "0:a?", "-f", "null", "-",
               "-map", "0:v:0", "-f", "hash", "-hash", "sha256", "-"], C.CONVERT_TIMEOUT)
@@ -156,7 +186,11 @@ def decode_and_hash(path: str) -> dict:
     for ln in r.stdout.splitlines():
         if ln.startswith("SHA256="):
             digest = ln.split("=", 1)[1].strip()
-    return {"ok": r.returncode == 0 and not errs, "errors": errs[:5], "error_count": len(errs),
+    decoded = r.returncode == 0
+    return {"decoded": decoded, "ok": decoded,  # ok kept as an alias of decoded
+            "warnings": errs[:5] if decoded and errs else [],
+            "errors": [] if decoded else errs[:5],
+            "error_count": 0 if decoded else len(errs),
             "hash": digest}
 
 
@@ -207,16 +241,20 @@ def check(info: dict) -> list[dict]:
         else:
             add("video", f"{float(avg or r or 0):.2f} to {fps} fps")
     # Keyframes: one at every multiple of the interval, so each segment starts on one.
+    # Fail closed: a failed or empty packet listing must not be remuxed or stamped.
     keys, frames = info["keyframes"], info["frames"]
     dur_v = _picture_seconds(info)
     t0 = info.get("first_pts") or 0.0
     half = 0.5 / fps
-    rel = [k - t0 for k in keys]
-    missing = [n * kf for n in range(int((dur_v - half) // kf) + 1)
-               if not any(abs(k - n * kf) <= half for k in rel)]
-    gaps = [b - a for a, b in zip(rel, rel[1:] + [dur_v])]
-    if frames and (not keys or missing or (gaps and max(gaps) > kf + half)):
-        add("video", f"keyframes every {kf:g}s")
+    if not info.get("packets_ok") or not frames:
+        add("video", "could not confirm keyframes")
+    else:
+        rel = [k - t0 for k in keys]
+        missing = [n * kf for n in range(int((dur_v - half) // kf) + 1)
+                   if not any(abs(k - n * kf) <= half for k in rel)]
+        gaps = [b - a for a, b in zip(rel, rel[1:] + [dur_v])]
+        if not keys or missing or (gaps and max(gaps) > kf + half):
+            add("video", f"keyframes every {kf:g}s")
     a = info.get("audio")
     if not a:
         add("audio", "added silent audio")
@@ -255,11 +293,14 @@ def _labels(findings: list[dict]) -> list[str]:
     return out
 
 
-def preview(path: str) -> dict:
+def preview(path: str, timeout: int | None = None) -> dict:
     """Quick look at an upload (no decode): what the converter will do with it, in
     the shape conform_plan() reports. `converted` is True when the picture is
-    re-encoded."""
-    info = inspect_video(path)
+    re-encoded. Uses INGEST_PREVIEW_TIMEOUT (default 15 s) and raises
+    subprocess.TimeoutExpired if the packet listing exceeds it, so the upload
+    request can give up without failing the upload."""
+    budget = PREVIEW_TIMEOUT if timeout is None else timeout
+    info = inspect_video(path, packet_timeout=budget, raise_on_packet_timeout=True)
     if "error" in info:
         return C.conform_plan(C.probe_streams(path), path)
     findings = check(info)
@@ -291,7 +332,7 @@ def process(src: str, tmp: str, folder: str | None, is_gif: bool = False,
     if "error" in info:
         return _result(outcome="rejected", reason=f"not a readable video ({info['error']})")
     dec = decode_and_hash(src)
-    if not dec["ok"]:
+    if not dec["decoded"]:
         first = dec["errors"][0] if dec["errors"] else "ffmpeg exit code"
         return _result(outcome="rejected",
                        reason=f"failed full decode ({dec['error_count']} errors: {first})")
@@ -306,6 +347,8 @@ def process(src: str, tmp: str, folder: str | None, is_gif: bool = False,
         findings = [{"fix": "video", "label": "GIF converted to video"}]
     else:
         findings = check(info)
+    if dec.get("warnings") and not is_gif:
+        findings.append({"fix": "video", "label": "re-encoded after decode warnings"})
     plan = "full" if is_gif else plan_from(findings, C.SKIP_MATCHING)
     if not C.SKIP_MATCHING and not is_gif:
         findings = findings or [{"fix": "video", "label": "re-encoded (CONVERT_SKIP_MATCHING=false)"}]
@@ -336,7 +379,7 @@ def process(src: str, tmp: str, folder: str | None, is_gif: bool = False,
     out_hash = src_hash
     if not left and plan != "remux":
         odec = decode_and_hash(tmp)
-        if not odec["ok"]:
+        if not odec["decoded"]:
             left = ["output failed a decode check"] + odec["errors"][:1]
         out_hash = odec["hash"]
     if left:

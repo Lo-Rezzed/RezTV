@@ -354,7 +354,9 @@ class Converter:
                 return
             self._started = True
         threading.Thread(target=self._run, daemon=True, name="converter").start()
-        # Re-queue anything interrupted by a restart.
+        # Re-queue only uploads interrupted by a restart (still pending or
+        # mid-convert). Ready library files are left alone; a later, separately
+        # approved step will batch-normalize existing media.
         db = self.session_factory()
         try:
             for m in db.query(self.Media).filter(
