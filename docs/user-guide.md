@@ -36,7 +36,7 @@ this:
 | Frame rate | **30 fps, constant** | 29.97 fps, 60 fps, or "variable"/"automatic" |
 | Video codec | **H.264** | HEVC/H.265, ProRes |
 | Pixel format | **yuv420p** (8-bit 4:2:0) | 10-bit, 4:2:2, 4:4:4 |
-| Size | **1280x720** (the size this station is set to in `STATION_RESOLUTION`; match yours if it differs) | other sizes are re-encoded and letterboxed to fit |
+| Size | **1280x720** (the code default; match yours if `STATION_RESOLUTION` is set differently) | other sizes are re-encoded and letterboxed to fit |
 | Loops | **exactly 8 seconds** (240 frames at 30 fps) | 7.99 s or 8.01 s |
 | Sound | AAC stereo 44.1 kHz, or none (a silent track is added) | |
 
@@ -176,7 +176,7 @@ Each line of the log starts a run with the channel's mode and how many videos (a
 
 ## Server load
 
-A channel re-encodes its picture live, which is the main cost. A Separate audio channel uses about the same CPU as a Standard one: it reads one extra audio file and encodes the same single sound track. On a 4-core server, plan on one 1080p channel per core or so. The optional `STREAM_AUDIO_LOUDNORM=true` setting evens out music volume again live; it is off by default because music is already evened out when it is uploaded.
+A channel re-encodes its picture live, which is the main cost. A Separate audio channel uses about the same CPU as a Standard one: it reads one extra audio file and encodes the same single sound track. The code default is 720p. On a 4-core server, plan on about one 1080p live-encode channel per core, or a little more headroom at the 720p default. The optional `STREAM_AUDIO_LOUDNORM=true` setting evens out music volume again live; it is off by default because music is already evened out when it is uploaded.
 
 ## Stream logs
 

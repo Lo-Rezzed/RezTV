@@ -34,6 +34,25 @@ STREAM_LOUDNORM_TARGET = float(os.getenv("STATION_LOUDNORM_TARGET", "-16"))
 # between sessions ffmpeg restarts on a song boundary and the HLS playlist continues.
 AUDIO_SESSION_MINUTES = max(1.0, float(os.getenv("AUDIO_SESSION_MINUTES", "60")))
 
+# HLS segment length in seconds. Keyframes stay every 2 seconds (see _VIDEO_OUT).
+# An explicit STATION_HLS_TIME in the environment always wins.
+DEFAULT_HLS_TIME = 4
+DEFAULT_KEYFRAME_INTERVAL = 2
+
+
+def hls_time() -> int:
+    """Seconds per HLS segment; read at command-build time so tests can override it."""
+    raw = os.getenv("STATION_HLS_TIME", "").strip()
+    if not raw:
+        return DEFAULT_HLS_TIME
+    try:
+        value = int(raw)
+    except ValueError:
+        raise RuntimeError(f"STATION_HLS_TIME must be a whole number of seconds, got {raw!r}")
+    if value < 1:
+        raise RuntimeError("STATION_HLS_TIME must be at least 1")
+    return value
+
 # playlist_id -> _Channel
 running_processes: dict[int, "_Channel"] = {}
 _lock = threading.Lock()
@@ -89,7 +108,7 @@ def _hls_out(stream_dir: Path, output_m3u8: Path) -> list[str]:
     # and a filler block, the next ffmpeg continues the same playlist and segment
     # numbering and marks the join, so viewers keep watching across the switch.
     return [
-        "-f", "hls", "-hls_time", "6", "-hls_list_size", "10",
+        "-f", "hls", "-hls_time", str(hls_time()), "-hls_list_size", "10",
         "-hls_flags", "delete_segments+append_list+omit_endlist+independent_segments+discont_start",
         "-hls_segment_filename", str(stream_dir / "segment_%03d.ts"),
         str(output_m3u8),

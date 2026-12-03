@@ -17,7 +17,7 @@ Once the upload finishes, RezTV converts the file in the background to the stati
 
 | Setting | Default | Change in `.env` |
 |---|---|---|
-| Size | 1920x1080. Other sizes are scaled to fit and letterboxed with black bars, never stretched or cropped | `STATION_RESOLUTION` |
+| Size | 1280x720. Other sizes are scaled to fit and letterboxed with black bars, never stretched or cropped | `STATION_RESOLUTION` |
 | Frame rate | 30 fps, constant | `STATION_FPS` |
 | Video | H.264, yuv420p | |
 | Audio | AAC stereo, 44.1 kHz, 128 kbps | |
