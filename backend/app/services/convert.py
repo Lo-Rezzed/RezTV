@@ -23,7 +23,7 @@ FFPROBE_BIN = os.getenv("FFPROBE_BIN", "ffprobe")
 def _parse_resolution(value: str) -> tuple[int, int]:
     m = re.fullmatch(r"\s*(\d{2,5})\s*[xX:]\s*(\d{2,5})\s*", value or "")
     if not m:
-        raise RuntimeError(f"STATION_RESOLUTION must look like 1920x1080, got {value!r}")
+        raise RuntimeError(f"STATION_RESOLUTION must look like 1280x720, got {value!r}")
     w, h = int(m.group(1)), int(m.group(2))
     if w % 2 or h % 2:
         raise RuntimeError("STATION_RESOLUTION width and height must be even numbers")
@@ -37,7 +37,10 @@ def _bool(name: str, default: bool) -> bool:
     return v.strip().lower() in {"1", "true", "yes", "on"}
 
 
-WIDTH, HEIGHT = _parse_resolution(os.getenv("STATION_RESOLUTION", "1920x1080"))
+# Code default for new stations. An explicit STATION_RESOLUTION in the
+# environment always wins, so existing 1080p installs are unchanged.
+DEFAULT_RESOLUTION = "1280x720"
+WIDTH, HEIGHT = _parse_resolution(os.getenv("STATION_RESOLUTION", DEFAULT_RESOLUTION))
 FPS = int(os.getenv("STATION_FPS", "30"))
 LOUDNORM = _bool("STATION_LOUDNORM", True)
 LOUDNORM_TARGET = float(os.getenv("STATION_LOUDNORM_TARGET", "-16"))

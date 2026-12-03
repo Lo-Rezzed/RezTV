@@ -5,7 +5,7 @@
 - A Linux VPS (Ubuntu 22.04 or 24.04 recommended)
 - Docker and Docker Compose installed
 - At least 2 CPU cores and 4 GB RAM (more recommended for multiple channels; uploads are converted on the server, which also uses CPU)
-- Enough disk space for your videos. Converted 1080p files are usually 0.5 to 1.5 GB per hour
+- Enough disk space for your videos. Converted 720p files are typically well under 1 GB per hour; 1080p, if you set that size, is often 0.5 to 1.5 GB per hour
 
 ## Install Docker (Ubuntu)
 
@@ -75,7 +75,8 @@ Every upload is converted to one station format so channels play smoothly. The d
 
 | Setting | Default | What it does |
 |---|---|---|
-| `STATION_RESOLUTION` | `1920x1080` | Size of every video. Others are letterboxed to fit |
+| `STATION_RESOLUTION` | `1280x720` | Size of every video. Others are letterboxed to fit |
+| `STATION_HLS_TIME` | `4` | HLS segment length in seconds. Keyframes stay every 2 seconds |
 | `STATION_FPS` | `30` | Frame rate |
 | `STATION_LOUDNORM` | `true` | Evens out volume between videos |
 | `STATION_LOUDNORM_TARGET` | `-16` | Loudness target in LUFS |

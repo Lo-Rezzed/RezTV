@@ -12,7 +12,7 @@ Upload videos, create channels, schedule continuous playout, and share a clean p
 - Upload music (MP3, M4A, AAC, FLAC, WAV, OGG) for channels with a separate audio playlist
 - Three channel modes: **Standard** (each video plays with its own sound), **Separate audio** (a video playlist and a music playlist that loop independently and play together) or **Mixed** (finished programs alternating with filler blocks of shuffled clips under music)
 - Uploads already in the station format skip re-encoding
-- Automatic conversion of every upload to one station format (1080p, 30 fps, H.264/AAC, even volume, silent track added when needed)
+- Automatic conversion of every upload to one station format (720p, 30 fps, H.264/AAC, even volume, silent track added when needed)
 - Media folders, with whole-folder adds to a channel
 - Create multiple channels
 - Drag & drop playlist reordering
@@ -61,11 +61,12 @@ RezTV only listens on the server itself (`127.0.0.1:8000`), so it is not reachab
 
 ```bash
 cd backend
-pip install -r requirements.txt pytest
+pip install -r requirements-dev.txt
 pytest
 ```
 
-The conversion tests need `ffmpeg` and `ffprobe` installed.
+`requirements-dev.txt` adds `pytest` and `httpx` (needed by FastAPI's test client) on top of the runtime requirements. The conversion and stream tests also need `ffmpeg` and `ffprobe` installed.
+
 
 ## License
 

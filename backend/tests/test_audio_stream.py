@@ -68,11 +68,18 @@ def test_song_longer_than_filler_block_plays_to_its_end(tmp_path, monkeypatch):
     assert abs(first["played"] - length) < 0.2
     log = (tmp_path / "logs" / "channel_4242.log").read_text()
     assert "Slot finished; next: filler" in log      # exit 0, straight to the next block
-    # The first block's HLS output holds the whole song (one 6 s segment at most).
-    seg = tmp_path / "hls" / "playlist_4242" / "segment_000.ts"
-    out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
-                          "-of", "csv=p=0", str(seg)], capture_output=True, text=True).stdout
-    assert float(out) >= length - 0.5
+    # The first block's HLS output holds the whole song. With 4 s segments a
+    # 5 s song spans more than one file; ignore a trailing segment left empty
+    # if the next block started before stop().
+    segs = sorted((tmp_path / "hls" / "playlist_4242").glob("segment_*.ts"))
+    assert segs
+    total = 0.0
+    for seg in segs:
+        out = subprocess.run(["ffprobe", "-v", "error", "-show_entries", "format=duration",
+                              "-of", "csv=p=0", str(seg)], capture_output=True, text=True).stdout.strip()
+        if out:
+            total += float(out)
+    assert total >= length - 0.5
 
 
 def test_separate_audio_session_ends_on_song_boundary(tmp_path, monkeypatch):
