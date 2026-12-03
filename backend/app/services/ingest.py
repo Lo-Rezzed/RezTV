@@ -19,9 +19,10 @@ re-encoded (never remuxed or stamped).
 
 Outcomes: "passed" (already on spec, only copied), "normalized" (changed, with a list
 of human-readable changes) or "rejected" (unreadable, cannot be decoded, or the
-result would not verify; also a duplicate when DUPLICATE_POLICY=reject). Length is
-never a reason to reject or change a clip. Duplicates are allowed by default until
-the Keep anyway control lands.
+result would not verify). A video whose decoded picture matches one already in the
+library is never rejected for it: it is accepted and flagged (see "duplicate" in the
+result), and the admin can Keep anyway or remove it. Length is never a reason to
+reject a clip; see policies.py for the small silent Filler length fix.
 
 The spec comes from the same settings as the converter (STATION_RESOLUTION,
 STATION_FPS, STATION_HLS_TIME and the CONVERT_* variables); see convert.py.
@@ -36,16 +37,12 @@ import subprocess
 from fractions import Fraction
 
 from app.services import convert as C
+from app.services import policies
 
 log = logging.getLogger("reztv.ingest")
 
 THREADS = int(os.getenv("CONVERT_THREADS", "2"))
 NICE = int(os.getenv("CONVERT_NICE", "19"))
-# What to do with a video whose decoded picture matches one already in the library:
-# "allow" (default) or "reject". The approved policy is flag-and-Keep-anyway; until
-# that control lands in a follow-up change, duplicates are accepted so an upload is
-# never hard-rejected for being a copy. Set reject to refuse them now.
-DUPLICATE_POLICY = os.getenv("DUPLICATE_POLICY", "allow").strip().lower()
 AUDIO_LENGTH_TOLERANCE = 0.1   # seconds the sound may differ from the picture
 # Upload-page preview budget. A long program must not stall the admin request;
 # if this elapses, the upload is still saved and queued with an empty conform note.
@@ -317,7 +314,7 @@ def preview(path: str, timeout: int | None = None) -> dict:
 # ---------------------------------------------------------------- run
 def _result(**kw) -> dict:
     base = {"outcome": None, "changes": [], "reason": None, "source_hash": None,
-            "video_hash": None, "stamp": None, "plan": None}
+            "video_hash": None, "stamp": None, "plan": None, "duplicate": None, "note": None}
     base.update(kw)
     return base
 
@@ -326,7 +323,8 @@ def process(src: str, tmp: str, folder: str | None, is_gif: bool = False,
             find_duplicate=None) -> dict:
     """Normalize one video from `src` into `tmp` (an .mp4 path, written only when the
     result verifies). `find_duplicate(hash)` returns the name of a library file with the
-    same decoded picture, or None. Returns outcome / changes / reason / hashes / stamp;
+    same decoded picture, or None. Returns outcome / changes / reason / hashes / stamp /
+    duplicate / note;
     on "rejected" nothing is left at `tmp`."""
     info = inspect_video(src)
     if "error" in info:
@@ -337,11 +335,8 @@ def process(src: str, tmp: str, folder: str | None, is_gif: bool = False,
         return _result(outcome="rejected",
                        reason=f"failed full decode ({dec['error_count']} errors: {first})")
     src_hash = dec["hash"]
-    if src_hash and find_duplicate and DUPLICATE_POLICY != "allow":
-        other = find_duplicate(src_hash)
-        if other:
-            return _result(outcome="rejected", source_hash=src_hash,
-                           reason=f"duplicate: same picture as {other}")
+    # A copy of something already in the library is flagged, never refused.
+    duplicate = find_duplicate(src_hash) if src_hash and find_duplicate else None
 
     if is_gif:
         findings = [{"fix": "video", "label": "GIF converted to video"}]
@@ -350,20 +345,29 @@ def process(src: str, tmp: str, folder: str | None, is_gif: bool = False,
     if dec.get("warnings") and not is_gif:
         findings.append({"fix": "video", "label": "re-encoded after decode warnings"})
     plan = "full" if is_gif else plan_from(findings, C.SKIP_MATCHING)
+    # Filler length: a silent fix of up to 15 frames to a whole number of segments,
+    # or a soft note for anything further off. Never a reason to reject.
+    frames_now = round(_picture_seconds(info) * C.FPS) if info["frames"] and not is_gif else 0
+    lp = policies.length_policy(frames_now, folder)
+    target = lp["target"]
+    if target:
+        plan = "full"
+        log.info("Filler length fix: %d to %d frames", frames_now, target)
     if not C.SKIP_MATCHING and not is_gif:
         findings = findings or [{"fix": "video", "label": "re-encoded (CONVERT_SKIP_MATCHING=false)"}]
     length = None
     if not is_gif:
         # Keep the source's length: a whole number of station frames, never padded,
         # trimmed or stretched (the sound is cut or padded to match the picture).
-        length = round(_picture_seconds(info) * C.FPS) / C.FPS if info["frames"] else None
+        length = (target or frames_now) / C.FPS if info["frames"] else None
     audio_info = {"has_audio": bool(info["audio"]), "duration": info["duration"]}
     if plan == "remux":
         cmd = C.build_remux_command(src, tmp)
     elif plan == "audio":
         cmd = C.build_audio_fix_command(src, tmp, audio_info, folder, length)
     else:
-        cmd = C.build_command(src, tmp, audio_info, is_gif, folder, length)
+        pad = max(0, target - frames_now) if target else 0
+        cmd = C.build_command(src, tmp, audio_info, is_gif, folder, length, pad_frames=pad)
     log.info("Normalizing: plan %s (%s)", plan,
              "; ".join(_labels(findings)) or "already on spec")
     r = _run(cmd, C.CONVERT_TIMEOUT)
@@ -377,6 +381,8 @@ def process(src: str, tmp: str, folder: str | None, is_gif: bool = False,
     out = inspect_video(tmp)
     left = [out["error"]] if "error" in out else [f["label"] for f in check(out)]
     out_hash = src_hash
+    if not left and target and out["frames"] != target:
+        left = [f"length {out['frames']} frames, wanted {target}"]
     if not left and plan != "remux":
         odec = decode_and_hash(tmp)
         if not odec["decoded"]:
@@ -388,7 +394,7 @@ def process(src: str, tmp: str, folder: str | None, is_gif: bool = False,
                        reason="output still off spec: " + "; ".join(left))
     return _result(outcome="normalized" if findings else "passed",
                    changes=_labels(findings), source_hash=src_hash, video_hash=out_hash,
-                   stamp=spec_stamp(), plan=plan)
+                   stamp=spec_stamp(), plan=plan, duplicate=duplicate, note=lp["note"])
 
 
 def _discard(path: str) -> None:

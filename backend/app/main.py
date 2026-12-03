@@ -145,7 +145,23 @@ def _ensure_ingest_columns():
             if name not in cols:
                 conn.execute(text(f"ALTER TABLE media ADD COLUMN {name} VARCHAR"))
 
+def _ensure_policy_columns():
+    # Upload policies: duplicate flag, original keep time, soft note.
+    cols = [c["name"] for c in inspect(engine).get_columns("media")]
+    with engine.begin() as conn:
+        if "duplicate_of" not in cols:
+            conn.execute(text("ALTER TABLE media ADD COLUMN duplicate_of INTEGER"))
+        if "duplicate_name" not in cols:
+            conn.execute(text("ALTER TABLE media ADD COLUMN duplicate_name VARCHAR"))
+        if "duplicate_ok" not in cols:
+            conn.execute(text("ALTER TABLE media ADD COLUMN duplicate_ok BOOLEAN NOT NULL DEFAULT false"))
+        if "original_expires" not in cols:
+            conn.execute(text("ALTER TABLE media ADD COLUMN original_expires FLOAT"))
+        if "note" not in cols:
+            conn.execute(text("ALTER TABLE media ADD COLUMN note VARCHAR"))
+
 _ensure_ingest_columns()
+_ensure_policy_columns()
 
 from app.services.convert import (Converter, probe as probe_media, probe_streams,
                                   conform_plan, measure_duration)
@@ -587,7 +603,10 @@ def media_public(m: Media) -> dict:
             "enabled": m.enabled is not False, "duration_measured": m.duration_source == "measured",
             "vocals": m.vocals, "outcome": m.outcome,
             "changes": json.loads(m.changes) if m.changes else [],
-            "verified": bool(m.spec_stamp) and m.spec_stamp == ingest_spec_stamp()}
+            "verified": bool(m.spec_stamp) and m.spec_stamp == ingest_spec_stamp(),
+            "duplicate": ({"of": m.duplicate_of, "name": m.duplicate_name}
+                          if m.duplicate_of and not m.duplicate_ok else None),
+            "note": m.note, "original_expires": m.original_expires}
 
 def playlist_public(p: Playlist) -> dict:
     return {"id": p.id, "name": p.name, "description": p.description,
@@ -851,9 +870,25 @@ async def reconvert_media(media_id: int, db: Session = Depends(get_db),
     if not media.original_path or not os.path.exists(media.original_path):
         raise HTTPException(status_code=400, detail="Original upload is not available to convert again")
     media.status, media.error = "pending", None
-    media.outcome = media.changes = media.spec_stamp = None
+    media.outcome = media.changes = media.spec_stamp = media.note = None
+    media.duplicate_of = media.duplicate_name = None
+    media.duplicate_ok = False
     db.commit()
     converter.enqueue(media.id)
+    return media_public(media)
+
+@app.post("/media/{media_id}/keep")
+async def keep_duplicate(media_id: int, db: Session = Depends(get_db),
+                         username: str = Depends(verify_admin)):
+    """"Keep anyway": the admin has seen the possible-duplicate flag and wants the video."""
+    media = db.query(Media).filter(Media.id == media_id).first()
+    if not media:
+        raise HTTPException(status_code=404, detail="Media not found")
+    if not media.duplicate_of:
+        raise HTTPException(status_code=400, detail="This video is not flagged as a duplicate")
+    media.duplicate_ok = True
+    db.commit()
+    log.info("Media %s kept by %s although it matches media %s", media.id, username, media.duplicate_of)
     return media_public(media)
 
 MEDIA_SORTS = ("oldest", "newest", "title")
@@ -1162,6 +1197,9 @@ async def delete_media(
 
     db.execute(playlist_media.delete().where(playlist_media.c.media_id == media_id))
     db.execute(playlist_audio.delete().where(playlist_audio.c.media_id == media_id))
+    # Videos flagged as copies of this one no longer have anything to point at.
+    db.query(Media).filter(Media.duplicate_of == media_id).update(
+        {Media.duplicate_of: None, Media.duplicate_name: None}, synchronize_session=False)
     db.delete(media)
     db.commit()
     return {"status": "deleted", "media_id": media_id}

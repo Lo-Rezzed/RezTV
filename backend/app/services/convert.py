@@ -14,11 +14,14 @@ from fnmatch import fnmatch
 from fractions import Fraction
 import subprocess
 import threading
+import time
 
 log = logging.getLogger("reztv.convert")
 
 FFMPEG_BIN = os.getenv("FFMPEG_BIN", "ffmpeg")
 FFPROBE_BIN = os.getenv("FFPROBE_BIN", "ffprobe")
+SWEEP_CHECK_SECONDS = 600          # how often an idle converter looks at the clock
+SWEEP_INTERVAL_SECONDS = 3600      # expired originals are swept at most this often
 
 
 def _parse_resolution(value: str) -> tuple[int, int]:
@@ -46,7 +49,9 @@ FPS = int(os.getenv("STATION_FPS", "30"))
 LOUDNORM = _bool("STATION_LOUDNORM", True)
 LOUDNORM_TARGET = float(os.getenv("STATION_LOUDNORM_TARGET", "-16"))
 GIF_MIN_SECONDS = float(os.getenv("GIF_MIN_SECONDS", "30"))
-KEEP_ORIGINALS = _bool("KEEP_ORIGINALS", False)
+# The upload as the admin sent it is kept this many days after it is normalized,
+# then removed by a light cleanup (see policies.sweep_originals). 0 = remove at once.
+KEEP_ORIGINALS_DAYS = float(os.getenv("KEEP_ORIGINALS_DAYS", "14"))
 CONVERT_PRESET = os.getenv("CONVERT_PRESET", "veryfast")
 CONVERT_CRF = os.getenv("CONVERT_CRF", "20")
 CONVERT_TIMEOUT = int(os.getenv("CONVERT_TIMEOUT_SECONDS", "21600"))  # 6 hours
@@ -297,11 +302,12 @@ def build_audio_command(src: str, dst: str) -> list[str]:
 
 
 def build_command(src: str, dst: str, info: dict, is_gif: bool, folder: str | None = None,
-                  length: float | None = None) -> list[str]:
+                  length: float | None = None, pad_frames: int = 0) -> list[str]:
     """Full conversion to the station spec. Keyframes land exactly every
     keyframe_interval() seconds (forced, closed GOP, no scene-cut keyframes) so HLS
     segments start on a keyframe. `length` (seconds, a whole number of frames) pins
-    the output to the source's length, with the sound padded or cut to match."""
+    the output to the source's length, with the sound padded or cut to match.
+    `pad_frames` repeats the last picture that many frames (the Filler length fix)."""
     cmd = [FFMPEG_BIN, "-hide_banner", "-loglevel", "error", "-y"]
     loops = 0
     if is_gif:
@@ -315,7 +321,9 @@ def build_command(src: str, dst: str, info: dict, is_gif: bool, folder: str | No
         cmd += ["-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100"]
     vf = (f"scale={WIDTH}:{HEIGHT}:force_original_aspect_ratio=decrease:flags=lanczos,"
           f"pad={WIDTH}:{HEIGHT}:(ow-iw)/2:(oh-ih)/2:color=black,setsar=1,"
-          f"fps={FPS},format=yuv420p")
+          f"fps={FPS}"
+          + (f",tpad=stop_mode=clone:stop_duration={pad_frames / FPS:.6f}" if pad_frames > 0 else "")
+          + ",format=yuv420p")
     kf = keyframe_interval()
     gop = FPS * kf
     cmd += ["-map", "0:v:0", "-map", "0:a:0" if has_audio else "1:a:0", "-vf", vf]
@@ -347,6 +355,7 @@ class Converter:
         self.q: "queue.Queue[int]" = queue.Queue()
         self._started = False
         self._lock = threading.Lock()
+        self._last_sweep = 0.0
 
     def start(self):
         with self._lock:
@@ -372,11 +381,32 @@ class Converter:
 
     def _run(self):
         while True:
-            mid = self.q.get()
+            try:
+                mid = self.q.get(timeout=SWEEP_CHECK_SECONDS)
+            except queue.Empty:
+                self._maybe_sweep()      # idle: a good time for the light cleanup
+                continue
             try:
                 self.convert(mid)
             except Exception:
                 log.exception("Conversion crashed for media %s", mid)
+            self._maybe_sweep()
+
+    def _maybe_sweep(self):
+        """Remove expired originals at most once an hour, and never before the
+        cleanup start hour (default 5 AM Eastern). Only the age check runs: nothing
+        is converted or re-hashed."""
+        from app.services import policies
+        if time.time() - self._last_sweep < SWEEP_INTERVAL_SECONDS:
+            return
+        if not policies.cleanup_window_open():
+            return
+        self._last_sweep = time.time()
+        try:
+            policies.sweep_originals(self.session_factory, self.Media,
+                                     os.getenv("MEDIA_PATH", "/app/media"))
+        except Exception:
+            log.exception("Cleanup of expired originals failed")
 
     def _set(self, mid, **fields):
         db = self.session_factory()
@@ -392,15 +422,15 @@ class Converter:
         finally:
             db.close()
 
-    def _duplicate_of(self, mid: int, picture_hash: str) -> str | None:
-        """Name of another library video with this decoded picture (station-wide)."""
+    def _duplicate_of(self, mid: int, picture_hash: str) -> tuple[int, str] | None:
+        """(id, name) of another library video with this decoded picture (station-wide)."""
         db = self.session_factory()
         try:
             m = db.query(self.Media).filter(
                 self.Media.id != mid, self.Media.status == "ready",
                 (self.Media.source_hash == picture_hash) | (self.Media.video_hash == picture_hash)
             ).order_by(self.Media.id).first()
-            return (m.original_filename or m.filename) if m else None
+            return (m.id, m.original_filename or m.filename) if m else None
         finally:
             db.close()
 
@@ -436,7 +466,7 @@ class Converter:
                     self._set(mid, status="failed", error=result["reason"][:500],
                               outcome="rejected", changes=None,
                               source_hash=result["source_hash"], video_hash=None,
-                              spec_stamp=None)
+                              spec_stamp=None, note=None, duplicate_of=None, duplicate_name=None)
                     log.warning("Media %s rejected: %s", mid, result["reason"])
                     return
                 out = probe(tmp, kind)
@@ -447,7 +477,8 @@ class Converter:
             log.warning("Conversion failed for media %s: %s", mid, e)
             self._set(mid, status="failed", error=str(e)[:500])
             return
-        keep = KEEP_ORIGINALS
+        keep = KEEP_ORIGINALS_DAYS > 0
+        expires = time.time() + KEEP_ORIGINALS_DAYS * 86400 if keep else None
         if not keep:
             try:
                 os.remove(src)
@@ -455,13 +486,17 @@ class Converter:
                 log.warning("Could not remove original %s: %s", src, e)
         fields = {}
         if result is not None:
+            dup = result.get("duplicate")
             fields = {"outcome": result["outcome"],
                       "changes": json.dumps(result["changes"]) if result["changes"] else None,
                       "source_hash": result["source_hash"], "video_hash": result["video_hash"],
-                      "spec_stamp": result["stamp"]}
+                      "spec_stamp": result["stamp"], "note": result.get("note"),
+                      "duplicate_of": dup[0] if dup else None,
+                      "duplicate_name": dup[1] if dup else None, "duplicate_ok": False}
         if self._set(mid, status="ready", error=None, duration=out["duration"],
                      duration_source="measured" if out["duration"] else None,
-                     original_path=src if keep else None, **fields) is None:
+                     original_path=src if keep else None, original_expires=expires,
+                     **fields) is None:
             # Deleted while converting: clean up the result too.
             for p in (dst, src):
                 if p and os.path.exists(p):

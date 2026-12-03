@@ -648,9 +648,15 @@
         (isAudio && m.vocals ? ` ${vocalsTag(m.vocals)}` : "") +
         (isAudio && ready && m.duration_measured === false ? ` <span class="tag" title="Length read from the upload's metadata; Re-measure audio durations checks it">length unverified</span>` : "") +
         (showFolder ? ` <span style="color:#888; font-size:0.85rem;">in ${esc(m.folder)}</span>` : "");
+      // Possible duplicate: accepted and playable; the admin decides.
+      const dupLine = m.duplicate
+        ? `<br><small style="color:#c80;">Possible duplicate of ID ${m.duplicate.of}${m.duplicate.name ? " (" + esc(m.duplicate.name) + ")" : ""}.
+            <button onclick="keepDuplicate(${m.id})">Keep anyway</button>
+            <button onclick="deleteMedia(${m.id})" style="background:#ffdddd; color:#c00;">Remove</button></small>` : "";
+      const noteLine = m.note ? `<br><small style="color:#888;">Note: ${esc(m.note)}</small>` : "";
       return `
         <li class="${off ? "track-off" : ""}">
-          <span>ID ${m.id}: ${esc(m.original_filename || m.filename)} ${kindTag} ${badge}${ingestTag} <span style="color:#888; font-size:0.85rem;">${ready ? fmt(m.duration) : ""}</span>${ready && m.outcome === "normalized" && m.changes && m.changes.length ? `<br><small style="color:#888;">Changed: ${esc(m.changes.join("; "))}</small>` : ""}${m.status === "failed" && m.error ? `<br><small style="color:#c00;">${esc(m.error)}</small>` : ""}</span>
+          <span>ID ${m.id}: ${esc(m.original_filename || m.filename)} ${kindTag} ${badge}${ingestTag} <span style="color:#888; font-size:0.85rem;">${ready ? fmt(m.duration) : ""}</span>${ready && m.outcome === "normalized" && m.changes && m.changes.length ? `<br><small style="color:#888;">Changed: ${esc(m.changes.join("; "))}</small>` : ""}${m.status === "failed" && m.error ? `<br><small style="color:#c00;">${esc(m.error)}</small>` : ""}${dupLine}${noteLine}</span>
           <div>
             <button onclick="moveMedia(${m.id}, '${esc(m.folder)}')">Move</button>
             ${isAudio ? `<select title="Lyrics tag" onchange="setVocals(${m.id}, this.value)">
@@ -1338,6 +1344,15 @@
       } else {
         alert("Failed to remove from channel");
       }
+    }
+
+    async function keepDuplicate(mediaId) {
+      const res = await fetch(`${API}/media/${mediaId}/keep`, { method: "POST" });
+      if (!res.ok) {
+        const d = await res.json().catch(() => ({}));
+        alert(`Could not keep it: ${d.detail || res.status}`);
+      }
+      loadMedia();
     }
 
     // ========== Delete ==========
