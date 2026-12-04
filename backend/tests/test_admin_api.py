@@ -130,7 +130,8 @@ def test_upload_reports_conform_decision(client, tmp_path, rate, converted):
     subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi",
                     "-i", f"testsrc=size={convert.WIDTH}x{convert.HEIGHT}:rate={rate}",
                     "-f", "lavfi", "-i", "sine=sample_rate=44100", "-ac", "2", "-c:a", "aac",
-                    "-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(src)], check=True)
+                    "-t", "1", "-c:v", "libx264", "-profile:v", "high", "-level:v", "3.1",
+                    "-pix_fmt", "yuv420p", str(src)], check=True)
     with open(src, "rb") as f:
         r = client.post("/upload", headers=AUTH, data={"folder": "Filler"},
                         files={"file": ("clip.mp4", f, "video/mp4")})
@@ -159,7 +160,8 @@ def test_upload_still_queues_when_preview_fails(client, tmp_path, monkeypatch, e
     subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-f", "lavfi",
                     "-i", f"testsrc=size={convert.WIDTH}x{convert.HEIGHT}:rate=30",
                     "-f", "lavfi", "-i", "sine=sample_rate=44100", "-ac", "2", "-c:a", "aac",
-                    "-t", "1", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(src)], check=True)
+                    "-t", "1", "-c:v", "libx264", "-profile:v", "high", "-level:v", "3.1",
+                    "-pix_fmt", "yuv420p", str(src)], check=True)
     with open(src, "rb") as f:
         r = client.post("/upload", headers=AUTH, data={"folder": "Filler"},
                         files={"file": ("clip.mp4", f, "video/mp4")})

@@ -29,7 +29,7 @@ BIG = (W * 2, H * 2)
 NARROW = (EVEN(H), EVEN(H))                # square: narrower than the station picture
 WIDE = (W, EVEN(H // 2))                   # wider than the station picture
 
-GOOD_V = ["-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p",
+GOOD_V = ["-c:v", "libx264", "-preset", "veryfast", "-profile:v", "high", "-level:v", "3.1", "-pix_fmt", "yuv420p",
           "-g", str(GOP), "-keyint_min", str(GOP), "-sc_threshold", "0",
           "-force_key_frames", f"expr:gte(t,n_forced*{KF})"]
 GOOD_A = ["-c:a", "aac", "-b:a", "128k", "-ar", "44100", "-ac", "2"]
@@ -71,6 +71,7 @@ def clips(tmp_path_factory):
     make("08_239_frames.mp4", _src(secs=8, hue=161) + ["-frames:v", "239"] + GOOD_V + GOOD_A
          + ["-shortest"] + FASTSTART)
     make("09_one_keyframe.mp4", _src(hue=184) + ["-c:v", "libx264", "-preset", "veryfast",
+                                                 "-profile:v", "high", "-level:v", "3.1",
                                                  "-pix_fmt", "yuv420p", "-g", "999",
                                                  "-keyint_min", "999", "-sc_threshold", "0"]
          + GOOD_A + FASTSTART)
@@ -442,3 +443,40 @@ def test_length_policy_numbers():
     assert lp(SEG - 1)["target"] == SEG
     assert lp(0) == {"target": None, "note": None}
     assert policies.length_policy(SEG * 2 - 3, "Programs") == {"target": None, "note": None}
+
+
+# ---- profile and level: High @ 3.1 only ------------------------------------------
+def _clip_at_level(tmp_path, level, profile="high", name=None):
+    out = tmp_path / (name or f"lvl{level}.mp4")
+    args = _src() + [a for a in GOOD_V]
+    args[args.index("-profile:v") + 1] = profile
+    args[args.index("-level:v") + 1] = level
+    _ff(args + GOOD_A + FASTSTART, out)
+    return out
+
+
+def test_spec_stamp_names_the_profile_and_level():
+    assert ingest.spec_stamp() == f"{W}x{H}@{FPS}/kf{KF}/high3.1/v2"
+
+
+def test_a_clip_at_level_3_2_is_reencoded_not_stamped_as_it_is(tmp_path):
+    ok, off = _clip_at_level(tmp_path, "3.1"), _clip_at_level(tmp_path, "3.2")
+    info = ingest.inspect_video(str(off))
+    assert (info["profile"], info["level"]) == ("High", 32)
+    labels = [f["label"] for f in ingest.check(info)]
+    assert labels == ["H.264 High@3.2 to High@3.1"]
+    assert ingest.check(ingest.inspect_video(str(ok))) == []
+    res = ingest.process(str(off), str(tmp_path / "out.mp4"), "Programs")
+    assert res["outcome"] == "normalized" and res["plan"] == "full"
+    assert res["changes"] == ["H.264 High@3.2 to High@3.1"] and res["stamp"] == ingest.spec_stamp()
+    out = ingest.inspect_video(str(tmp_path / "out.mp4"))
+    assert (out["profile"], out["level"]) == ("High", 31) and ingest.check(out) == []
+    res = ingest.process(str(ok), str(tmp_path / "ok.mp4"), "Programs")
+    assert res["outcome"] == "passed" and res["plan"] == "remux"
+
+
+def test_other_profiles_are_reencoded_too(tmp_path):
+    main_p = _clip_at_level(tmp_path, "3.1", profile="main", name="main.mp4")
+    labels = [f["label"] for f in ingest.check(ingest.inspect_video(str(main_p)))]
+    assert labels == ["H.264 Main@3.1 to High@3.1"]
+    assert ingest.preview(str(main_p))["converted"] is True

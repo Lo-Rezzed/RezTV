@@ -33,6 +33,25 @@ STREAM_LOUDNORM_TARGET = float(os.getenv("STATION_LOUDNORM_TARGET", "-16"))
 # Separate-audio channels play music in sessions of whole songs of about this length;
 # between sessions ffmpeg restarts on a song boundary and the HLS playlist continues.
 AUDIO_SESSION_MINUTES = max(1.0, float(os.getenv("AUDIO_SESSION_MINUTES", "60")))
+# Standard channels: how video is put on air (see plan_runs). A channel's own setting wins;
+# this is the station default. auto = copy files already in station format, encode the rest.
+ENGINES = ("auto", "copy", "encode")
+COPY_BACKOFF_MAX = float(os.getenv("STREAM_COPY_BACKOFF_MAX", "30"))
+
+
+def station_engine() -> str:
+    """The station default playout mode (STREAM_ENGINE), read when used so tests can override it."""
+    raw = os.getenv("STREAM_ENGINE", "encode").strip().lower() or "encode"
+    if raw not in ENGINES:
+        log.warning("STREAM_ENGINE=%r is not one of %s; using encode", raw, "/".join(ENGINES))
+        return "encode"
+    return raw
+
+
+def effective_engine(src: dict) -> str:
+    """A channel's own mode, else the station default."""
+    own = (src.get("engine") or "").strip().lower()
+    return own if own in ENGINES else station_engine()
 
 # HLS segment length in seconds. Keyframes stay every 2 seconds (see _VIDEO_OUT).
 # An explicit STATION_HLS_TIME in the environment always wins.
@@ -115,10 +134,21 @@ def _hls_out(stream_dir: Path, output_m3u8: Path) -> list[str]:
     ]
 
 
+def _standard_encode_parts() -> tuple[str, list[str], list[str]]:
+    """Picture filter, x264 args and audio codec args for Standard-channel live
+    encode. Taken from convert so they match the normalizer (High @ 3.1, same
+    pixels and sound). Mixed, overlay and separate-audio use _VIDEO_OUT (Main,
+    zerolatency) and are not changed."""
+    from app.services import convert as C
+    return C.station_vfilter(), C.station_x264_args(), C.station_audio_codec_args()
+
+
 def _build_cmd(concat_file: Path, stream_dir: Path, output_m3u8: Path,
                loop: bool = True) -> list[str]:
-    """Standard channel: each video plays with its own sound.
-    loop=False plays the list once and exits (a program slot on a mixed channel)."""
+    """Mixed-channel program slot: each video plays with its own sound.
+    loop=False plays the list once and exits (a program slot on a mixed channel).
+    Unchanged since before copy playout (Main profile, zerolatency); Standard
+    channels use _build_standard_encode_cmd."""
     return [
         FFMPEG_BIN, "-hide_banner", "-loglevel", "warning",
         "-re", "-f", "concat", "-safe", "0", "-stream_loop", "-1" if loop else "0",
@@ -128,6 +158,109 @@ def _build_cmd(concat_file: Path, stream_dir: Path, output_m3u8: Path,
         *_AUDIO_OUT,
         *_hls_out(stream_dir, output_m3u8),
     ]
+
+
+def _build_standard_encode_cmd(concat_file: Path, stream_dir: Path, output_m3u8: Path,
+                               loop: bool = True) -> list[str]:
+    """Standard channel live encode: the same H.264 profile, level, pixels and audio as
+    a normalized file, so a copy/encode join differs only in timestamps. Only Standard
+    channels use this; Mixed, separate-audio and overlay keep the commands they had
+    before copy playout (_build_cmd, _build_separate_audio_cmd)."""
+    vf, x264, audio = _standard_encode_parts()
+    return [
+        FFMPEG_BIN, "-hide_banner", "-loglevel", "warning",
+        "-re", "-f", "concat", "-safe", "0", "-stream_loop", "-1" if loop else "0",
+        "-i", str(concat_file),
+        "-vf", vf,
+        *x264,
+        "-af", "aresample=44100",
+        *audio,
+        *_hls_out(stream_dir, output_m3u8),
+    ]
+
+
+def _build_copy_cmd(concat_file: Path, stream_dir: Path, output_m3u8: Path,
+                    loop: bool = True) -> list[str]:
+    """Standard channel, files already in station format: no decoding or encoding, the
+    video and sound are copied into the same HLS output as the encode path (same segment
+    length, same playlist options), so the two can follow each other on one channel."""
+    return [
+        FFMPEG_BIN, "-hide_banner", "-loglevel", "warning",
+        "-re", "-f", "concat", "-safe", "0", "-stream_loop", "-1" if loop else "0",
+        "-i", str(concat_file),
+        "-map", "0:v:0", "-map", "0:a:0", "-c", "copy",
+        *_hls_out(stream_dir, output_m3u8),
+    ]
+
+
+_FIT_CACHE: dict = {}
+
+
+def copy_unfit_reason(path: str) -> str | None:
+    """Why a file that is stamped may still not be copied: its actual H.264 profile and
+    level (read from the file, not from the database) are not the station's High @ 3.1.
+    None means it is fine to copy. Cached per file version, so a channel restart does
+    not probe the whole list again."""
+    from app.services import convert as C
+    try:
+        st = os.stat(path)
+    except OSError:
+        return "file is missing"
+    key = (path, st.st_mtime_ns, st.st_size)
+    if key not in _FIT_CACHE:
+        details = C.probe_streams(path)
+        vids = [s for s in details.get("streams") or [] if s.get("codec_type") == "video"
+                and not (s.get("disposition") or {}).get("attached_pic")]
+        if len(_FIT_CACHE) > 5000:
+            _FIT_CACHE.clear()
+        _FIT_CACHE[key] = ("cannot read the video stream" if not vids else
+                           C.profile_level_problem(vids[0].get("profile"), vids[0].get("level")))
+    return _FIT_CACHE[key]
+
+
+def vet_stamped(src: dict) -> dict:
+    """A copy of `src` whose `video_stamped` is False for any stamped file whose real
+    profile/level do not match the station (reason in `video_unfit`), so auto/copy
+    live-encode it instead. Only stamped files are probed."""
+    stamped = list(src.get("video_stamped") or [])
+    unfit = {}
+    for i, f in enumerate(src.get("video") or []):
+        if i < len(stamped) and stamped[i]:
+            why = copy_unfit_reason(f)
+            if why:
+                stamped[i] = False
+                unfit[i] = why
+    return {**src, "video_stamped": stamped, "video_unfit": unfit}
+
+
+def plan_runs(src: dict, engine: str, blocked=()) -> list[dict]:
+    """Split a standard channel's list into runs, in order. Each run is a stretch of
+    neighbouring files that go on air the same way: {"engine": "copy"|"encode",
+    "files": [...], "fallbacks": [(file, reason), ...]}.
+    - encode: one run, every file live-encoded (the way channels always worked).
+    - auto / copy: a file is copied only when it is stamped with the current station
+      spec (src["video_stamped"]) and has not failed to copy earlier in this session
+      (`blocked`, auto only); every other file is live-encoded, with the reason noted.
+    A list that is all one kind is one run, so ffmpeg is not restarted. Only a change
+    between kinds starts a new ffmpeg (the HLS playlist carries on, marked discontinuous)."""
+    files = list(src["video"])
+    if engine == "encode" or not files:
+        return [{"engine": "encode", "files": files, "fallbacks": []}] if files else []
+    stamped = list(src.get("video_stamped") or [])
+    runs: list[dict] = []
+    for i, f in enumerate(files):
+        reason = None
+        if not (i < len(stamped) and stamped[i]):
+            reason = (src.get("video_unfit") or {}).get(i) or "not stamped with the current station spec"
+        elif f in blocked:
+            reason = "copy failed earlier"
+        kind = "encode" if reason else "copy"
+        if not runs or runs[-1]["engine"] != kind:
+            runs.append({"engine": kind, "files": [], "fallbacks": []})
+        runs[-1]["files"].append(f)
+        if reason:
+            runs[-1]["fallbacks"].append((f, reason))
+    return runs
 
 
 def _video_out(overlay: tuple[Path, Path] | None) -> list[str]:
@@ -188,6 +321,10 @@ def _normalize_source(src) -> dict:
                 "filler": list(src.get("filler") or []),
                 "filler_seconds": float(src.get("filler_seconds") or DEFAULT_FILLER_SECONDS),
                 "overlay": bool(src.get("overlay", False)),
+                # Standard channels: this channel's playout mode ("" = station default),
+                # and per video file: stamped with the current station spec?
+                "engine": str(src.get("engine") or ""),
+                "video_stamped": [bool(x) for x in (src.get("video_stamped") or [])],
                 # Optional per-file info ({"id", "title", "duration"}), same order as the lists.
                 "video_meta": list(src.get("video_meta") or []),
                 "audio_meta": list(src.get("audio_meta") or []),
@@ -197,6 +334,7 @@ def _normalize_source(src) -> dict:
                 "recent": list(src.get("recent") or [])}
     return {"mode": "standard", "video": list(src or []), "audio": [], "filler": [],
             "filler_seconds": DEFAULT_FILLER_SECONDS, "overlay": False,
+            "engine": "", "video_stamped": [],
             "video_meta": [], "audio_meta": [], "filler_meta": [], "rotation": {}, "recent": []}
 
 
@@ -303,6 +441,14 @@ class _Channel:
         self.program_idx = 0
         self.block = 0
         self.overlay: OverlayTicker | None = None
+        # Standard channels (see plan_runs): which run is on air, how it is encoded,
+        # and files whose copy run failed (live-encoded until the channel restarts).
+        self.engine = "encode"
+        self.run_idx = 0
+        self.runs_n = 1
+        self.run_engine = "encode"
+        self.run_files: list[str] = []
+        self.copy_blocked: set[str] = set()
         self._fresh = True             # clear old HLS files only on the first start
         self.thread = threading.Thread(target=self._supervise, daemon=True,
                                        name=f"stream-{playlist_id}")
@@ -349,8 +495,31 @@ class _Channel:
             return _build_separate_audio_cmd(
                 video_concat, audio_concat, stream_dir, out,
                 overlay=self._overlay(src, stream_dir, vmeta, self.songs))
-        _write_concat(video_concat, src["video"])
-        return _build_cmd(video_concat, stream_dir, out)
+        self.engine = effective_engine(src)
+        if self.engine != "encode":
+            src = vet_stamped(src)      # a stamp is not enough: the file itself must be High@3.1
+        runs = plan_runs(src, self.engine, self.copy_blocked)
+        self.runs_n = len(runs)
+        run = runs[self.run_idx % len(runs)]
+        self.run_engine, self.run_files = run["engine"], list(run["files"])
+        self._log_plan(runs, run)
+        _write_concat(video_concat, run["files"])
+        build = _build_copy_cmd if run["engine"] == "copy" else _build_standard_encode_cmd
+        # One run loops forever in one ffmpeg; several runs play one after the other.
+        return build(video_concat, stream_dir, out, loop=len(runs) == 1)
+
+    def _log_plan(self, runs: list[dict], run: dict):
+        n_copy = sum(len(r["files"]) for r in runs if r["engine"] == "copy")
+        n_all = sum(len(r["files"]) for r in runs)
+        self.logger.write(f"Playout mode {self.engine}: {n_copy} of {n_all} files can be copied; "
+                          f"this run: {run['engine']} ({len(run['files'])} files), "
+                          f"run {self.run_idx % len(runs) + 1} of {len(runs)}")
+        for f, reason in run["fallbacks"]:
+            self.logger.write(f"Live encode for {os.path.basename(f)}: {reason}")
+        fb = sum(len(r["fallbacks"]) for r in runs)
+        if fb and self.engine != "encode":
+            log.info("Channel %s: %d file(s) use live encode instead of copy (%s mode)",
+                     self.playlist_id, fb, self.engine)
 
     def _music_run(self, src: dict) -> bool:
         return src["mode"] == "separate_audio" or (
@@ -494,6 +663,22 @@ class _Channel:
                     self.logger.write("Music session finished; starting the next one")
                     backoff = BACKOFF_START
                     continue
+                if files["mode"] == "standard" and self.last_exit == 0 and self.runs_n > 1:
+                    # A copy or encode run of a mixed list finished: the next kind follows.
+                    self.run_idx += 1
+                    self.logger.write("Run finished; starting the next one")
+                    backoff = BACKOFF_START
+                    continue
+                if (files["mode"] == "standard" and self.last_exit != 0
+                        and self.run_engine == "copy" and self.engine == "auto"):
+                    # Copying failed: these files go on air by live encode instead.
+                    self.copy_blocked.update(self.run_files)
+                    self.logger.write(f"Copy failed (ffmpeg code {self.last_exit}); "
+                                      f"{len(self.run_files)} file(s) use live encode "
+                                      f"until the channel is restarted")
+                    log.warning("Channel %s: copy playout failed, falling back to live encode "
+                                "for %d file(s)", self.playlist_id, len(self.run_files))
+                    backoff = BACKOFF_START
                 if files["mode"] == "mixed" and self.last_exit == 0:
                     # Slot finished normally: go straight to the next one.
                     if self.phase == "filler":
@@ -511,7 +696,7 @@ class _Channel:
             self.restarts += 1
             self.logger.write(f"Restarting in {backoff:.0f}s")
             self.stop_event.wait(backoff)
-            backoff = min(backoff * 2, BACKOFF_MAX)
+            backoff = min(backoff * 2, COPY_BACKOFF_MAX if self.run_engine == "copy" else BACKOFF_MAX)
         self._kill()
         self._stop_overlay()
         self.logger.write(f"=== {time.strftime('%Y-%m-%d %H:%M:%S')} stopped ===")
@@ -557,7 +742,9 @@ def stream_status(playlist_id: int) -> dict:
     tr = ch.tracker
     now_playing = (tr.songs[tr.idx].get("title") if tr and 0 <= tr.idx < len(tr.songs) else None)
     return {"running": True, "ffmpeg_alive": alive, "restarts": ch.restarts,
-            "last_exit_code": ch.last_exit, "slot": ch.phase, "now_playing": now_playing}
+            "last_exit_code": ch.last_exit, "slot": ch.phase, "now_playing": now_playing,
+            "engine": ch.engine, "run_engine": ch.run_engine,
+            "copy_fallbacks": len(ch.copy_blocked)}
 
 
 def read_log_tail(playlist_id: int, lines: int = 100) -> list[str]:

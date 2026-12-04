@@ -10,9 +10,10 @@ needs_ffmpeg = pytest.mark.skipif(not shutil.which("ffmpeg"), reason="ffmpeg not
 
 
 def details(r="30/1", avg="30/1", size=(convert.WIDTH, convert.HEIGHT), codec="h264",
-            pix="yuv420p", fmt="mov,mp4,m4a,3gp,3g2,mj2"):
+            pix="yuv420p", fmt="mov,mp4,m4a,3gp,3g2,mj2", profile="High", level=31):
     return {"format": {"format_name": fmt},
             "streams": [{"codec_type": "video", "codec_name": codec, "pix_fmt": pix,
+                         "profile": profile, "level": level,
                          "width": size[0], "height": size[1], "sample_aspect_ratio": "1:1",
                          "r_frame_rate": r, "avg_frame_rate": avg},
                         {"codec_type": "audio", "codec_name": "aac", "sample_rate": "44100",
@@ -61,7 +62,7 @@ def _make(path, rate="30", vf=None, vfr=False):
         cmd += ["-vf", vf]
     if vfr:
         cmd += ["-fps_mode", "vfr"]
-    cmd += ["-c:v", "libx264", "-pix_fmt", "yuv420p", str(path)]
+    cmd += ["-c:v", "libx264", "-profile:v", "high", "-level:v", "3.1", "-pix_fmt", "yuv420p", str(path)]
     subprocess.run(cmd, check=True)
     return str(path)
 
@@ -84,3 +85,21 @@ def test_real_off_spec_files_are_conformed_to_cfr_30(tmp_path, kind):
     subprocess.run(convert.build_command(src, dst, convert.probe(src), False), check=True)
     assert _rates(dst) == ("30/1", "30/1")
     assert convert.conform_plan(convert.probe_streams(dst), dst, skip_matching=True)["action"] == "remux"
+
+
+# ---- H.264 profile and level are part of the station format ------------------
+@pytest.mark.parametrize("profile,level", [("High", 32), ("High", 40), ("Main", 31), ("High", 13),
+                                           ("Constrained Baseline", 31), ("High 10", 31), (None, None)])
+def test_other_profile_or_level_is_not_a_match(profile, level):
+    d = details(profile=profile, level=level)
+    v_ok, a_ok, why = convert.station_check(d, "a.mp4")
+    assert not v_ok and not a_ok and "H.264" in why and "High@3.1" in why
+    plan = convert.conform_plan(d, "a.mp4", True)
+    assert plan["action"] == "reencode" and plan["converted"]
+
+
+def test_high_3_1_is_the_station_profile_and_level():
+    assert convert.station_check(details(profile="High", level=31), "a.mp4")[:2] == (True, True)
+    assert convert.profile_level_problem("High", 31) is None
+    assert convert.profile_level_problem("High", 32) == "H.264 High@3.2 (station High@3.1)"
+    assert convert.profile_level_problem(None, 0) == "H.264 ?@? (station High@3.1)"

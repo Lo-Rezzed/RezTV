@@ -24,6 +24,9 @@ library is never rejected for it: it is accepted and flagged (see "duplicate" in
 result), and the admin can Keep anyway or remove it. Length is never a reason to
 reject a clip; see policies.py for the small silent Filler length fix.
 
+The spec includes the H.264 profile and level (High @ 3.1): a file at any other profile
+or level is re-encoded, never stamped as it is.
+
 The spec comes from the same settings as the converter (STATION_RESOLUTION,
 STATION_FPS, STATION_HLS_TIME and the CONVERT_* variables); see convert.py.
 """
@@ -53,7 +56,8 @@ PACKET_TIMEOUT = 600
 def spec_stamp() -> str:
     """Identifies the station spec a file was verified against. When any part of it
     changes (size, frame rate, keyframe spacing), older stamps no longer match."""
-    return f"{C.WIDTH}x{C.HEIGHT}@{C.FPS}/kf{C.keyframe_interval()}/v1"
+    return (f"{C.WIDTH}x{C.HEIGHT}@{C.FPS}/kf{C.keyframe_interval()}"
+            f"/{C.X264_PROFILE}{C.X264_LEVEL}/v2")
 
 
 def _run(cmd: list[str], timeout: int) -> subprocess.CompletedProcess:
@@ -121,6 +125,7 @@ def inspect_video(path: str, packet_timeout: int = PACKET_TIMEOUT,
         "format": fmt.get("format_name", ""),
         "duration": float(fmt.get("duration") or 0) or None,
         "codec": v.get("codec_name"), "pix_fmt": v.get("pix_fmt"),
+        "profile": v.get("profile"), "level": v.get("level"),
         "width": v.get("width"), "height": v.get("height"),
         "sar": v.get("sample_aspect_ratio") or "1:1",
         "r_rate": v.get("r_frame_rate"), "avg_rate": v.get("avg_frame_rate"),
@@ -218,6 +223,10 @@ def check(info: dict) -> list[dict]:
         add("video", f"{info['codec']} to H.264")
     if info["pix_fmt"] != "yuv420p":
         add("video", f"{info['pix_fmt']} to yuv420p")
+    pl = (C.profile_level_problem(info.get("profile"), info.get("level"))
+          if info["codec"] == "h264" else None)
+    if pl:
+        add("video", f"{pl.split(' (')[0]} to High@{C.X264_LEVEL}")
     w, h = info["width"], info["height"]
     if (w, h) != (C.WIDTH, C.HEIGHT):
         add("video", f"{w}x{h} to {C.WIDTH}x{C.HEIGHT}")

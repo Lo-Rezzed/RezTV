@@ -16,7 +16,7 @@ import re
 import logging
 from contextlib import asynccontextmanager
 from app.services.hls import (start_playlist_stream, stop_playlist_stream, stop_all,
-                              stream_status, read_log_tail)
+                              stream_status, read_log_tail, ENGINES, station_engine)
 from app.core.database import SessionLocal
 
 logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO"),
@@ -160,8 +160,16 @@ def _ensure_policy_columns():
         if "note" not in cols:
             conn.execute(text("ALTER TABLE media ADD COLUMN note VARCHAR"))
 
+def _ensure_engine_column():
+    # Per-channel playout mode (auto|copy|encode); empty = the station default.
+    cols = [c["name"] for c in inspect(engine).get_columns("playlists")]
+    if "engine" not in cols:
+        with engine.begin() as conn:
+            conn.execute(text("ALTER TABLE playlists ADD COLUMN engine VARCHAR"))
+
 _ensure_ingest_columns()
 _ensure_policy_columns()
+_ensure_engine_column()
 
 from app.services.convert import (Converter, probe as probe_media, probe_streams,
                                   conform_plan, measure_duration)
@@ -275,7 +283,12 @@ def playlist_files_loader(playlist_id: int):
                 filler_m = db.query(Media).filter(
                     Media.folder == p.filler_folder, Media.kind == "video",
                     Media.status == "ready").order_by(Media.id).all()
+            current = ingest_spec_stamp()
             return {"mode": mode,
+                    "engine": p.engine or "",
+                    # Copy playout needs a file already verified against today's station spec.
+                    "video_stamped": [bool(m.spec_stamp) and m.spec_stamp == current
+                                      and os.path.isfile(m.filepath) for m in video_m],
                     "video": [m.filepath for m in video_m],
                     "audio": [m.filepath for m in audio_m],
                     "filler": [m.filepath for m in filler_m],
@@ -542,6 +555,11 @@ def _clean_text(v: str) -> str:
         raise ValueError("must not be empty")
     return v
 
+def _check_engine(v):
+    if v is not None and v != "" and v not in ENGINES:
+        raise ValueError(f"engine must be one of: {', '.join(ENGINES)} (or empty for the station default)")
+    return v
+
 def _check_mode(v):
     if v is not None and v not in CHANNEL_MODES:
         raise ValueError(f"mode must be one of: {', '.join(CHANNEL_MODES)}")
@@ -558,6 +576,11 @@ class PlaylistCreate(BaseModel):
     audio_shuffle: bool = False
     repeat_gap_tracks: int = Field(default=DEFAULT_REPEAT_GAP_TRACKS, ge=0, le=1000)
     repeat_gap_minutes: int = Field(default=DEFAULT_REPEAT_GAP_MINUTES, ge=0, le=7 * 24 * 60)
+    engine: str | None = None
+    @field_validator("engine")
+    @classmethod
+    def _engine(cls, v):
+        return _check_engine(v)
     @field_validator("mode")
     @classmethod
     def _mode(cls, v):
@@ -578,6 +601,11 @@ class PlaylistUpdate(BaseModel):
     audio_shuffle: bool | None = None
     repeat_gap_tracks: int | None = Field(default=None, ge=0, le=1000)
     repeat_gap_minutes: int | None = Field(default=None, ge=0, le=7 * 24 * 60)
+    engine: str | None = None   # "" = use the station default
+    @field_validator("engine")
+    @classmethod
+    def _engine(cls, v):
+        return _check_engine(v)
     @field_validator("mode")
     @classmethod
     def _mode(cls, v):
@@ -617,7 +645,8 @@ def playlist_public(p: Playlist) -> dict:
             "repeat_gap_tracks": p.repeat_gap_tracks if p.repeat_gap_tracks is not None
             else DEFAULT_REPEAT_GAP_TRACKS,
             "repeat_gap_minutes": p.repeat_gap_minutes if p.repeat_gap_minutes is not None
-            else DEFAULT_REPEAT_GAP_MINUTES}
+            else DEFAULT_REPEAT_GAP_MINUTES,
+            "engine": p.engine or None, "engine_effective": p.engine or station_engine()}
 
 class ReorderRequest(BaseModel):
     media_ids: List[int]
@@ -1044,7 +1073,8 @@ async def create_playlist(
                            if playlist.audio_folder and playlist.audio_folder.strip() else None,
                            audio_shuffle=playlist.audio_shuffle,
                            repeat_gap_tracks=playlist.repeat_gap_tracks,
-                           repeat_gap_minutes=playlist.repeat_gap_minutes)
+                           repeat_gap_minutes=playlist.repeat_gap_minutes,
+                           engine=playlist.engine or None)
     db.add(db_playlist)
     db.commit()
     db.refresh(db_playlist)
@@ -1418,13 +1448,17 @@ async def rename_playlist(
         playlist.repeat_gap_tracks = data.repeat_gap_tracks
     if data.repeat_gap_minutes is not None:
         playlist.repeat_gap_minutes = data.repeat_gap_minutes
+    engine_changed = False
+    if data.engine is not None and (data.engine or None) != playlist.engine:
+        playlist.engine = data.engine or None
+        engine_changed = playlist.mode == "standard"
     if mode_changed:
         # The audio playlist is kept when switching back to standard, so switching
         # modes back and forth never loses work.
         playlist.mode = data.mode
     db.commit()
     db.refresh(playlist)
-    if mode_changed or (filler_changed and playlist.mode in ("mixed", "separate_audio")):
+    if mode_changed or engine_changed or (filler_changed and playlist.mode in ("mixed", "separate_audio")):
         restart_if_running(db, playlist)
     return playlist_public(playlist)
 
