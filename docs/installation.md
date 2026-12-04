@@ -84,6 +84,7 @@ Every upload is converted to one station format so channels play smoothly. The d
 | `STATION_LOUDNORM_TARGET` | `-16` | Loudness target in LUFS |
 | `GIF_MIN_SECONDS` | `30` | Short GIFs loop until they last this long |
 | `KEEP_ORIGINALS_DAYS` | `14` | Each original upload is kept this many days after it is converted, then removed by a light cleanup (`0` removes it at once). Replaces `KEEP_ORIGINALS` |
+| `BACKFILL_SLEEP_SECONDS`, `BACKFILL_MAX_LOAD`, `BACKFILL_MIN_FREE_GB` | `3`, number of CPUs, `2` | Library backfill (opt-in, see the user guide): pause between files, the 1-minute load above which it waits, and the free disk space below which it stops |
 | `LOUDNORM_OFF_FOLDERS` | `*filler` | Folders (comma-separated, `*` wildcard, not case-sensitive) whose volume is not evened out, such as ambient Filler |
 | `ALIGN_LENGTH_FOLDERS` | `*filler` | Folders (comma-separated, `*` wildcard) where a clip within 15 frames of a whole number of HLS segments is quietly padded or trimmed to it |
 | `CLEANUP_NOT_BEFORE_HOUR`, `CLEANUP_TIMEZONE` | `5`, `America/New_York` | The cleanup of expired originals never runs before this hour of the day in that time zone |

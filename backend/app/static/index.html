@@ -122,6 +122,8 @@
         <option>25</option><option>50</option><option>100</option></select> per page</label>
       <button onclick="remeasureDurations()" id="remeasureBtn" title="Measure audio track lengths from the converted files (fixes lengths read from upload metadata)">Re-measure audio durations</button>
       <span id="remeasureStatus" style="color:#555; font-size:0.9rem;"></span>
+      <button onclick="prepareLibrary()" id="backfillBtn" title="One-time, opt-in: check older videos against the station format so they can play by stream copy. Runs one file at a time at the lowest priority.">Prepare library for copy playout</button>
+      <span id="backfillStatus" style="color:#555; font-size:0.9rem;"></span>
     </div>
     <div class="library">
       <div class="folder-sidebar">
@@ -816,6 +818,51 @@
       const r = d && d.result;
       status.textContent = !r ? "" : r.error ? `Failed: ${r.error}`
         : `Checked ${r.checked}, corrected ${r.changed}` + (r.missing ? `, ${r.missing} file(s) missing` : "") + (r.failed ? `, ${r.failed} could not be read` : "") + ".";
+      loadMedia(); loadPlaylists();
+    }
+
+    // ---- Library backfill (opt-in)
+    async function backfillStatus() {
+      const res = await fetch(`${API}/media/backfill`);
+      return res.ok ? res.json() : null;
+    }
+    function backfillText(d) {
+      const c = d.counts || {};
+      const parts = Object.entries(c).map(([k, v]) => `${v} ${k}`);
+      return (d.running ? `Working on ${d.current || "..."} (${d.total} to do): ` : "Last run: ") + (parts.join(", ") || "nothing yet")
+        + (d.stopped_because ? ` - ${d.stopped_because}` : "");
+    }
+    async function prepareLibrary() {
+      const st = await backfillStatus();
+      const lib = st && st.library;
+      const form = await askDialog("Prepare library for copy playout",
+        `<p style="margin:0;">Checks older videos against the station format, one file at a time, at the lowest priority.
+          Files already in the right format are only stamped (not rewritten). Others get a new file beside the old one,
+          which is checked before it is used; the old file is kept 14 days. Viewers see no change.
+          ${lib ? `${lib.verified} of ${lib.videos} videos are ready; ${lib.todo} to do.` : ""}</p>
+         <label><input type="checkbox" name="dry" checked> Dry run: only report what would happen</label>
+         <label><input type="checkbox" name="stamp"> Stamp only: no re-encoding</label>
+         <label>At most <input type="number" name="limit" min="1" style="width:5em"> files</label>
+         <label>For at most <input type="number" name="minutes" min="1" style="width:5em"> minutes</label>
+         <p style="margin:0; font-size:0.85rem;">A real run does not start before 5 AM Eastern.</p>`);
+      if (!form) return;
+      const num = n => form.elements[n].value ? Number(form.elements[n].value) : null;
+      const status = document.getElementById("backfillStatus");
+      const btn = document.getElementById("backfillBtn");
+      const res = await fetch(`${API}/media/backfill`, {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ dry_run: form.elements.dry.checked, stamp_only: form.elements.stamp.checked,
+                               limit: num("limit"), max_minutes: num("minutes") })
+      });
+      if (!res.ok) { status.textContent = errText(res, await readJson(res), "Could not start"); return; }
+      btn.disabled = true;
+      let d;
+      do {
+        await new Promise(r => setTimeout(r, 3000));
+        d = await backfillStatus();
+        if (d) status.textContent = backfillText(d);
+      } while (d && d.running);
+      btn.disabled = false;
       loadMedia(); loadPlaylists();
     }
 

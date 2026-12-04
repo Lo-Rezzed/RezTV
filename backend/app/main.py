@@ -160,6 +160,16 @@ def _ensure_policy_columns():
         if "note" not in cols:
             conn.execute(text("ALTER TABLE media ADD COLUMN note VARCHAR"))
 
+def _ensure_backfill_columns():
+    # Library backfill: when a file was stamped/replaced, the replaced file and its
+    # keep time, and the reason a file was left alone.
+    cols = [c["name"] for c in inspect(engine).get_columns("media")]
+    with engine.begin() as conn:
+        for name, kind in (("backfilled_at", "FLOAT"), ("replaced_path", "VARCHAR"),
+                           ("replaced_expires", "FLOAT"), ("backfill_error", "VARCHAR")):
+            if name not in cols:
+                conn.execute(text(f"ALTER TABLE media ADD COLUMN {name} {kind}"))
+
 def _ensure_engine_column():
     # Per-channel playout mode (auto|copy|encode); empty = the station default.
     cols = [c["name"] for c in inspect(engine).get_columns("playlists")]
@@ -169,6 +179,7 @@ def _ensure_engine_column():
 
 _ensure_ingest_columns()
 _ensure_policy_columns()
+_ensure_backfill_columns()
 _ensure_engine_column()
 
 from app.services.convert import (Converter, probe as probe_media, probe_streams,
@@ -1217,8 +1228,8 @@ async def delete_media(
     if not media:
         raise HTTPException(status_code=404, detail="Media not found")
 
-    # Delete the converted file and any kept original
-    for path in (media.filepath, media.original_path):
+    # Delete the converted file, any kept original, and any file the backfill replaced
+    for path in (media.filepath, media.original_path, media.replaced_path):
         try:
             if path and os.path.exists(path):
                 os.remove(path)
@@ -1521,6 +1532,78 @@ async def remeasure_status(db: Session = Depends(get_db), username: str = Depend
         Media.kind == "audio", Media.status == "ready", Media.duration_source.is_(None)).scalar()
     with _remeasure_lock:
         return {**_remeasure_state, "unmeasured": unmeasured}
+
+
+# ---------- Library backfill (opt-in; see services/backfill.py) ----------
+from app.services import backfill as backfill_svc
+from app.services import policies as policies_svc
+
+
+class BackfillRequest(BaseModel):
+    dry_run: bool = True          # the safe default: report only
+    stamp_only: bool = False
+    limit: int | None = None
+    max_minutes: float | None = None
+    not_before_hour: int | None = None
+
+    @field_validator("limit")
+    @classmethod
+    def _limit(cls, v):
+        if v is not None and v < 1:
+            raise ValueError("limit must be at least 1")
+        return v
+
+    @field_validator("max_minutes")
+    @classmethod
+    def _minutes(cls, v):
+        if v is not None and not 0 < v <= 1440:
+            raise ValueError("max_minutes must be between 0 and 1440")
+        return v
+
+    @field_validator("not_before_hour")
+    @classmethod
+    def _hour(cls, v):
+        if v is not None and not 0 <= v <= 23:
+            raise ValueError("not_before_hour must be 0-23")
+        return v
+
+
+@app.post("/media/backfill", status_code=202)
+def start_backfill(data: BackfillRequest | None = None, username: str = Depends(verify_admin)):
+    """Start the library backfill in the background (poll GET /media/backfill). One file
+    at a time at the lowest CPU priority; never before the cleanup hour (5 AM Eastern by
+    default) unless it is a dry run. Never started by anything but this call."""
+    data = data or BackfillRequest()
+    if backfill_svc.PROGRESS.snapshot()["running"]:
+        raise HTTPException(status_code=409, detail="A backfill is already running")
+    if not data.dry_run and not policies_svc.cleanup_window_open(hour=data.not_before_hour):
+        raise HTTPException(status_code=409, detail=(
+            f"Not before {policies_svc.CLEANUP_NOT_BEFORE_HOUR if data.not_before_hour is None else data.not_before_hour}:00 "
+            f"{policies_svc.CLEANUP_TIMEZONE}. Try a dry run now, or run it later."))
+    def work():
+        try:
+            backfill_svc.run(SessionLocal, Media, MEDIA_PATH, dry_run=data.dry_run,
+                             stamp_only=data.stamp_only, limit=data.limit,
+                             max_minutes=data.max_minutes, not_before_hour=data.not_before_hour)
+        except backfill_svc.BackfillBusy:
+            backfill_svc.PROGRESS.add("not started: a backfill is already running")
+        except Exception:
+            log.exception("Library backfill failed")
+            backfill_svc.PROGRESS.add("failed: see the server log")
+    threading.Thread(target=work, daemon=True, name="backfill").start()
+    return {"started": True}
+
+
+@app.get("/media/backfill")
+def backfill_status(db: Session = Depends(get_db), username: str = Depends(verify_admin)):
+    return {**backfill_svc.PROGRESS.snapshot(), "library": backfill_svc.counts(db, Media)}
+
+
+@app.post("/media/backfill/stop")
+def stop_backfill(username: str = Depends(verify_admin)):
+    """Stop after the file in progress."""
+    backfill_svc.PROGRESS.stop_requested = True
+    return {"stopping": backfill_svc.PROGRESS.snapshot()["running"]}
 
 
 # ---------- Station backups ----------
